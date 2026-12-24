@@ -5,8 +5,9 @@
 
 ## Commands
 - Build: `dotnet build BookTracking.slnx`
-- Tests: `dotnet test BookTracking.slnx` — only test project is `BookMetadata.Tests.Unit` (xunit, pure unit tests, no DB/services needed). Single class: `dotnet test BookMetadata.Tests.Unit --filter "FullyQualifiedName~EpubParserTests"`. Test data is built programmatically via `TestData/*Builder.cs`, no fixture files.
-- Run stack: `dotnet run --project BookTracking.AppHost` — Aspire starts Postgres (3 DBs), MinIO, all services, gateway on port 3000, PgWeb on 5050. Services depend on Aspire service discovery, so this is the way to run the system.
+- Tests: `dotnet test BookTracking.slnx --filter 'FullyQualifiedName!~Tests.Integration'` runs `BookMetadata.Tests.Unit` (parser tests) and `Catalog.Api.Tests` unit tests without infrastructure. PostgreSQL integration tests: `CATALOG_TEST_CONNECTION_STRING="Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=postgres" dotnet test Catalog.Api.Tests/Catalog.Api.Tests.csproj --filter 'FullyQualifiedName~Tests.Integration'`. Test data is built programmatically (no fixture files).
+- Frontend (from `manifold-frontend`): `npm run typecheck`, `npm run lint`, `npm run test` (Vitest), `npm run build`, `npm run test:e2e` (Playwright against build/preview; install browsers with `npx playwright install chromium webkit`). `npm run build` runs `prebuild` copying pdfjs assets into `public/pdfjs/`.
+- Run stack: `dotnet run --project BookTracking.AppHost` — Aspire starts Postgres (3 DBs), SeaweedFS (S3 on `localhost:8333`), all services, gateway on port 3000, PgWeb on 5050. Services depend on Aspire service discovery, so this is the way to run the system.
 - EF tooling: `dotnet-ef` is installed globally (no `.config/dotnet-tools.json`). Design-time commands work without a live DB: `dotnet ef dbcontext list --project Catalog.Api --no-build`.
 - Windows: while the Aspire stack is running, `dotnet build` emits MSB3026 file-lock warnings on the service exes — harmless, build still succeeds.
 
@@ -27,10 +28,11 @@
 - `Shared/Clients/*` (e.g. `FilesClient`) wraps the generated gRPC clients and streams uploads in 32 KB chunks — services depend on `IFilesClient`/`IMetadataClient`, not generated clients directly.
 - `Auth.Api` applies per-IP fixed-window rate limiting to `/register`, `/login` and `/refresh` (`AuthRateLimiting` section, `Enabled=false` disables it for tests). Logout is intentionally not limited.
 - That limit partitions on `Connection.RemoteIpAddress`, so behind the gateway it only works when forwarded headers are trusted: `ForwardedHeaders:Enabled` (on in Development, where the gateway is loopback) plus `KnownProxies`/`KnownNetworks` for the gateway in other environments. Leave it off for a deployment that exposes `Auth.Api` directly — an unverified `X-Forwarded-For` would let a client pick its own rate-limit bucket.
+- `Storage.Grpc` provisions the `books`/`covers` buckets and the `books` bucket CORS rule from `Seaweed:CorsAllowedOrigins` at startup (`StorageBootstrap`, fail-fast after retries); browser readers fetch presigned URLs directly from S3 with `credentials: "omit"`.
 - JWT options (`Jwt` section) use `ValidateOnStart()` with `SecretKey` min 32 chars; any service calling `AddJwtAuthentication` fails fast without it. The signing key is not stored in `appsettings.json`. In Development it is loaded from user secrets (`Jwt:SecretKey`; set the same value in `Auth.Api` and `Catalog.Api`), and `AppHost` propagates its environment to project resources. Deployments must supply `Jwt__SecretKey` via environment or a secret store.
 
 ## Docs
-- `README.md` (English) and `PROJECT.md` (Russian) describe the same system; README is canonical (architecture diagram, upload flow, example curl).
+- `README.md` (English) and `PROJECT.md` (Russian) describe the same system; README is canonical (architecture diagram, upload flow, reader flow, example curl). `MVP-CONTRACT.md` includes reading progress contracts after the owner-approved MVP extension.
 
 ## Development Rules
 

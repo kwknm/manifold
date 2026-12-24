@@ -14,9 +14,9 @@ namespace Catalog.Api.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropIndex(
-                name: "IX_Authors_UserId_FullName",
-                table: "Authors");
+            // This index is created by 20261108003500_AddAuthorUniqueIndex, which sorts
+            // after this migration. Drop it only when a database already has it.
+            migrationBuilder.Sql("""DROP INDEX IF EXISTS "IX_Authors_UserId_FullName";""");
 
             migrationBuilder.AddColumn<string>(
                 name: "NormalizedName",

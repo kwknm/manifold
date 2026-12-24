@@ -6,7 +6,11 @@ var builder = DistributedApplication.CreateBuilder(args);
 // Development runs load user secrets (Jwt:SecretKey for Auth and Catalog).
 var environmentName = builder.Environment.EnvironmentName;
 
-var postgres = builder.AddPostgres("postgres")
+// The data volume keeps its initial password, so the password must be stable
+// across runs. Read it from AppHost user secrets (Parameters:postgres-password).
+var postgresPassword = builder.AddParameter("postgres-password", secret: true);
+
+var postgres = builder.AddPostgres("postgres", password: postgresPassword)
     .WithDataVolume()
     .WithPgWeb(p => p.WithHostPort(5050));
 
@@ -15,7 +19,7 @@ var catalogDb = postgres.AddDatabase("catalog-db");
 var storageDb = postgres.AddDatabase("storage-db");
 
 var seaweedS3 = builder.AddSeaweedFS("seaweedfs")
-    .WithS3()
+    .WithS3(s3Port: 8333)
     .WithDataVolume();
 
 var authService = builder.AddProject<Projects.Auth_Api>("auth")
@@ -52,8 +56,6 @@ var catalogService = builder.AddProject<Projects.Catalog_Api>("catalog")
 
 var gateway = builder.AddYarp("gateway")
     .WithHostPort(3000)
-    // Keep in sync with Shared.UploadLimits.MaxRequestSizeBytes (100 MB + multipart overhead),
-    // otherwise the gateway rejects large uploads before they reach Catalog.Api.
     .WithEnvironment("Kestrel__Limits__MaxRequestBodySize", (110L * 1024 * 1024).ToString())
     .WithConfiguration(yarp =>
     {

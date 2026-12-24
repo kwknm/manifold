@@ -9,6 +9,7 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "DOTNET_ENVIRONMENT": "Development",
+        "ASPIRE_ENABLE_CONTAINER_TUNNEL": "false",
         "ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL": "https://localhost:21249",
         "ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL": "https://localhost:22187"
       }
@@ -21,6 +22,7 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "DOTNET_ENVIRONMENT": "Development",
+        "ASPIRE_ENABLE_CONTAINER_TUNNEL": "false",
         "ASPIRE_DASHBOARD_OTLP_ENDPOINT_URL": "http://localhost:19266",
         "ASPIRE_RESOURCE_SERVICE_ENDPOINT_URL": "http://localhost:20218"
       }

@@ -16,7 +16,8 @@ public class CatalogService(ILogger<CatalogService> logger, CatalogDbContext con
     private const int MaxPage = 10_000;
 
     public async Task<ErrorOr<BookResponse>> AddBookAsync(string title, string[] author, string? isbn,
-        Guid fileId, Guid? coverFileId, IReadOnlyCollection<Guid>? tagIds, Guid userId,
+        Guid fileId, Guid? coverFileId, int wordCount, bool wordCountIsEstimated,
+        IReadOnlyCollection<Guid>? tagIds, Guid userId,
         CancellationToken ct = default)
     {
         var tags = new List<Tag>();
@@ -42,6 +43,10 @@ public class CatalogService(ILogger<CatalogService> logger, CatalogDbContext con
             FileId = fileId,
             CoverFileId = coverFileId,
             UserId = userId,
+            WordCount = wordCount,
+            WordCountIsEstimated = wordCountIsEstimated,
+            WordCountStatus = Services.ReadingPlans.WordCountStatuses.Ready,
+            WordCountAnalyzedAt = DateTimeOffset.UtcNow,
             Authors = authors,
             Tags = tags
         };
@@ -172,7 +177,8 @@ public class CatalogService(ILogger<CatalogService> logger, CatalogDbContext con
 
         var presignedUrl = await filesClient.GetPresignedUrlAsync(fileId.Value, ct);
 
-        return new BookFileResponse(presignedUrl.Url, presignedUrl.FileName, presignedUrl.ContentType);
+        return new BookFileResponse(presignedUrl.Url, presignedUrl.FileName, presignedUrl.ContentType,
+            presignedUrl.SizeBytes);
     }
 
     public async Task<ErrorOr<BookResponse>> UpdateBookAsync(Guid bookId, UpdateBookRequest request,
@@ -310,6 +316,10 @@ public class CatalogService(ILogger<CatalogService> logger, CatalogDbContext con
             FileId = failedBook.FileId,
             CoverFileId = failedBook.CoverFileId,
             UserId = failedBook.UserId,
+            WordCount = failedBook.WordCount,
+            WordCountIsEstimated = failedBook.WordCountIsEstimated,
+            WordCountStatus = failedBook.WordCountStatus,
+            WordCountAnalyzedAt = failedBook.WordCountAnalyzedAt,
             Authors = authors,
             Tags = tagsResult.Value
         };
@@ -469,6 +479,244 @@ public class CatalogService(ILogger<CatalogService> logger, CatalogDbContext con
         Tags = row.Tags,
         UserId = row.UserId
     };
+
+    public async Task<ErrorOr<ReadingProgressLookup>> GetReadingProgressAsync(Guid bookId, Guid userId,
+        CancellationToken ct = default)
+    {
+        var ownsBook = await context.Books
+            .AsNoTracking()
+            .AnyAsync(x => x.Id == bookId && x.UserId == userId, ct);
+
+        if (!ownsBook)
+        {
+            return CatalogErrors.Book.NotFound;
+        }
+
+        var progress = await context.ReadingProgresses
+            .AsNoTracking()
+            .SingleOrDefaultAsync(x => x.BookId == bookId && x.UserId == userId, ct);
+
+        return new ReadingProgressLookup(progress is null ? null : ReadingProgressResponse.FromEntity(progress));
+    }
+
+    public async Task<ErrorOr<ReadingProgressResponse>> PutReadingProgressAsync(Guid bookId,
+        PutReadingProgressRequest request, Guid userId, CancellationToken ct = default)
+    {
+        var ownsBook = await context.Books
+            .AsNoTracking()
+            .AnyAsync(x => x.Id == bookId && x.UserId == userId, ct);
+
+        if (!ownsBook)
+        {
+            return CatalogErrors.Book.NotFound;
+        }
+
+        try
+        {
+            var progress = await context.ReadingProgresses
+                .SingleOrDefaultAsync(x => x.BookId == bookId && x.UserId == userId, ct);
+
+            if (progress is null)
+            {
+                progress = new ReadingProgress
+                {
+                    Id = Guid.NewGuid(),
+                    BookId = bookId,
+                    UserId = userId
+                };
+
+                await context.ReadingProgresses.AddAsync(progress, ct);
+            }
+
+            ApplyProgress(progress, request);
+            await CloseActivePlanIfBookFinishedAsync(bookId, userId, progress, ct);
+            await context.SaveChangesAsync(ct);
+
+            return ReadingProgressResponse.FromEntity(progress);
+        }
+        catch (DbUpdateException ex) when (ex.IsUniqueViolationOn(DbExceptionExtensions.ReadingProgressUserBookIndexName))
+        {
+            context.ChangeTracker.Clear();
+
+            var stillOwnsBook = await context.Books
+                .AsNoTracking()
+                .AnyAsync(x => x.Id == bookId && x.UserId == userId, ct);
+
+            if (!stillOwnsBook)
+            {
+                return CatalogErrors.Book.NotFound;
+            }
+
+            try
+            {
+                var winner = await context.ReadingProgresses
+                    .SingleAsync(x => x.BookId == bookId && x.UserId == userId, ct);
+
+                ApplyProgress(winner, request);
+                await CloseActivePlanIfBookFinishedAsync(bookId, userId, winner, ct);
+                await context.SaveChangesAsync(ct);
+
+                return ReadingProgressResponse.FromEntity(winner);
+            }
+            catch (Exception retryEx)
+            {
+                logger.LogError(retryEx,
+                    "Failed to update reading progress after conflict for book {BookId} and user {UserId}",
+                    bookId, userId);
+                return CatalogErrors.Book.FailedToUpdate;
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            logger.LogError(ex,
+                "Failed to save reading progress for book {BookId} and user {UserId}", bookId, userId);
+            return CatalogErrors.Book.FailedToUpdate;
+        }
+    }
+
+    private async Task CloseActivePlanIfBookFinishedAsync(
+        Guid bookId, Guid userId, ReadingProgress progress, CancellationToken ct)
+    {
+        var isFinished = progress.Status == "finished";
+
+        var plan = await context.ReadingPlans
+            .FirstOrDefaultAsync(x =>
+                x.BookId == bookId && x.UserId == userId &&
+                x.Status == Services.ReadingPlans.ReadingPlanStatuses.Active, ct);
+
+        if (plan is null)
+        {
+            return;
+        }
+
+        if (!isFinished && plan.WordCount > 0)
+        {
+            var (readWords, _, _) = Services.ReadingPlans.ReadingPlanScheduler.CalculateProgress(
+                plan.WordCount, progress.Percent, false);
+            isFinished = readWords >= plan.WordCount;
+        }
+
+        if (isFinished)
+        {
+            var now = DateTimeOffset.UtcNow;
+            plan.Status = Services.ReadingPlans.ReadingPlanStatuses.Completed;
+            plan.CompletedAt = now;
+            plan.UpdatedAt = now;
+        }
+    }
+
+    private static void ApplyProgress(ReadingProgress progress, PutReadingProgressRequest request)
+    {
+        var roundedPercent = request.Percent.HasValue
+            ? Math.Round(request.Percent.Value, 2, MidpointRounding.AwayFromZero)
+            : (decimal?)null;
+
+        progress.LocationType = request.LocationType;
+        progress.LocationVersion = request.LocationVersion;
+        progress.Location = request.Location;
+        progress.Percent = roundedPercent ?? progress.Percent;
+        progress.Status = request.Status;
+        progress.UpdatedAt = DateTimeOffset.UtcNow;
+    }
+
+    public async Task<ErrorOr<Success>> DeleteReadingProgressAsync(Guid bookId, Guid userId,
+        CancellationToken ct = default)
+    {
+        var ownsBook = await context.Books
+            .AsNoTracking()
+            .AnyAsync(x => x.Id == bookId && x.UserId == userId, ct);
+
+        if (!ownsBook)
+        {
+            return CatalogErrors.Book.NotFound;
+        }
+
+        await context.ReadingProgresses
+            .Where(x => x.BookId == bookId && x.UserId == userId)
+            .ExecuteDeleteAsync(ct);
+
+        return Result.Success;
+    }
+
+    public async Task<IReadOnlyList<ContinueReadingItemResponse>> GetContinueReadingAsync(int limit, Guid userId,
+        CancellationToken ct = default)
+    {
+        var take = Math.Clamp(limit, 1, 20);
+
+        var rows = await context.ReadingProgresses
+            .AsNoTracking()
+            .Where(p => p.UserId == userId && p.Status == "reading")
+            .Join(
+                context.Books.AsNoTracking().Where(b => b.UserId == userId),
+                p => new { BookId = p.BookId, UserId = p.UserId },
+                b => new { BookId = b.Id, UserId = b.UserId },
+                (p, b) => new { p, b })
+            .OrderByDescending(x => x.p.UpdatedAt)
+            .ThenBy(x => x.b.Id)
+            .Take(take)
+            .Select(x => new ContinueReadingRow
+            {
+                Id = x.b.Id,
+                Title = x.b.Title,
+                Authors = x.b.Authors.Select(a => a.FullName).ToList(),
+                CoverFileId = x.b.CoverFileId,
+                Percent = x.p.Percent,
+                UpdatedAt = x.p.UpdatedAt
+            })
+            .ToListAsync(ct);
+
+        var coverUrls = new Dictionary<Guid, string>();
+
+        var coverFileIds = rows
+            .Where(r => r.CoverFileId.HasValue)
+            .Select(r => r.CoverFileId!.Value)
+            .Distinct()
+            .ToList();
+
+        if (coverFileIds.Count > 0)
+        {
+            try
+            {
+                var urls = await filesClient.GetPresignedUrlsAsync(coverFileIds, ct);
+
+                foreach (var (fileId, result) in urls)
+                {
+                    coverUrls[fileId] = result.Url;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to generate cover URLs for {Count} continue-reading books",
+                    coverFileIds.Count);
+            }
+        }
+
+        return rows
+            .Select(row => new ContinueReadingItemResponse(
+                row.Id,
+                row.Title,
+                row.Authors,
+                row.CoverFileId.HasValue && coverUrls.TryGetValue(row.CoverFileId.Value, out var url)
+                    ? url
+                    : null,
+                row.Percent,
+                row.UpdatedAt))
+            .ToList();
+    }
+
+    private sealed class ContinueReadingRow
+    {
+        public Guid Id { get; init; }
+        public string Title { get; init; } = string.Empty;
+        public List<string> Authors { get; init; } = [];
+        public Guid? CoverFileId { get; init; }
+        public decimal Percent { get; init; }
+        public DateTimeOffset UpdatedAt { get; init; }
+    }
 
     private sealed class BookRow
     {

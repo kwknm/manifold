@@ -21,6 +21,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\BookMetadata.Parsers\BookMetadata.Parsers.csproj"/>
+        <ProjectReference Include="..\BookMetadata.Grpc\BookMetadata.Grpc.csproj"/>
     </ItemGroup>
 
 </Project>

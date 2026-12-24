@@ -10,6 +10,8 @@ public class BookMetadata
     public string Language { get; set; } = string.Empty;
     public string Isbn { get; set; } = string.Empty;
     public int PageCount { get; set; }
+    public int WordCount { get; set; }
+    public bool WordCountIsEstimated { get; set; }
     public byte[]? CoverImage { get; set; }
     public string CoverContentType { get; set; } = string.Empty;
     public bool HasCover => CoverImage is { Length: > 0 };

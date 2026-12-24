@@ -55,4 +55,34 @@ public class BookParser(IEnumerable<IBookParser>? parsers = null)
 
         return parser.Parse(stream);
     }
+
+    public ErrorOr<BookReadingStats> CountReadingStats(BookFormats.Format format, Stream stream,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(format);
+        ArgumentNullException.ThrowIfNull(stream);
+
+        ErrorOr<BookReadingStats> result = format.Kind switch
+        {
+            BookFormats.FormatKind.EPUB => Find<EpubParser>() is { } epub
+                ? epub.CountReadingStats(stream, ct)
+                : ParserNotFound(format),
+            BookFormats.FormatKind.FB2 => Find<Fb2Parser>() is { } fb2
+                ? fb2.CountReadingStats(stream, ct)
+                : ParserNotFound(format),
+            BookFormats.FormatKind.PDF => Find<PdfParser>() is { } pdf
+                ? pdf.CountReadingStats(stream, ct)
+                : ParserNotFound(format),
+            _ => ParserNotFound(format)
+        };
+
+        return result;
+
+        T? Find<T>() where T : class, IBookParser => _parsers.OfType<T>().FirstOrDefault();
+
+        static ErrorOr<BookReadingStats> ParserNotFound(BookFormats.Format format)
+            => Error.NotFound(
+                code: "BookMetadata.ParserNotFound",
+                description: $"No parser registered for format '{format.ContentType}'.");
+    }
 }

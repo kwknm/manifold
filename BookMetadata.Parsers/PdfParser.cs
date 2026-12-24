@@ -23,10 +23,13 @@ public class PdfParser : IBookParser
         try
         {
             using var document = PdfDocument.Open(stream);
+            var pageCount = document.NumberOfPages;
             var result = new BookMetadata
             {
                 Title = document.Information.Title ?? string.Empty,
-                PageCount = document.NumberOfPages
+                PageCount = pageCount,
+                WordCount = EstimateWords(pageCount),
+                WordCountIsEstimated = pageCount > 0
             };
 
             if (!string.IsNullOrWhiteSpace(document.Information.Author))
@@ -38,6 +41,10 @@ public class PdfParser : IBookParser
 
             return result;
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return Error.Failure(
@@ -45,6 +52,36 @@ public class PdfParser : IBookParser
                 description: $"Failed to parse PDF metadata: {ex.Message}");
         }
     }
+
+    public ErrorOr<BookReadingStats> CountReadingStats(Stream stream, CancellationToken ct = default)
+    {
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+        }
+
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            using var document = PdfDocument.Open(stream);
+            var pageCount = document.NumberOfPages;
+            ct.ThrowIfCancellationRequested();
+            return new BookReadingStats(EstimateWords(pageCount), pageCount > 0);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Error.Failure(
+                code: "BookMetadata.PdfParseFailed",
+                description: $"Failed to parse PDF metadata: {ex.Message}");
+        }
+    }
+
+    private static int EstimateWords(int pageCount)
+        => pageCount > 0 ? pageCount * 250 : 0;
 
     private static void SetCover(BookMetadata result, Stream stream)
     {

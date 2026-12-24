@@ -11,6 +11,8 @@ public interface ICatalogService
         string? isbn,
         Guid fileId,
         Guid? coverFileId,
+        int wordCount,
+        bool wordCountIsEstimated,
         IReadOnlyCollection<Guid>? tagIds,
         Guid userId,
         CancellationToken ct = default);
@@ -31,4 +33,16 @@ public interface ICatalogService
         CancellationToken ct = default);
 
     Task<ErrorOr<Success>> DeleteBookAsync(Guid bookId, Guid userId, CancellationToken ct = default);
+
+    Task<ErrorOr<ReadingProgressLookup>> GetReadingProgressAsync(
+        Guid bookId, Guid userId, CancellationToken ct = default);
+
+    Task<ErrorOr<ReadingProgressResponse>> PutReadingProgressAsync(
+        Guid bookId, PutReadingProgressRequest request, Guid userId, CancellationToken ct = default);
+
+    Task<ErrorOr<Success>> DeleteReadingProgressAsync(
+        Guid bookId, Guid userId, CancellationToken ct = default);
+
+    Task<IReadOnlyList<ContinueReadingItemResponse>> GetContinueReadingAsync(
+        int limit, Guid userId, CancellationToken ct = default);
 }

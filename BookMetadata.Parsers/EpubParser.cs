@@ -5,7 +5,7 @@ using VersOne.Epub.Options;
 
 namespace BookMetadata.Parsers;
 
-public class EpubParser : IBookParser
+public partial class EpubParser : IBookParser
 {
     private static readonly EpubReaderOptions ReaderOptions = new()
     {
@@ -45,27 +45,11 @@ public class EpubParser : IBookParser
                     description: "Failed to parse EPUB metadata: reader returned null.");
             }
 
-            var result = new BookMetadata
-            {
-                Title = book.Title
-            };
-
-            if (book.AuthorList.Count == 0 && !string.IsNullOrWhiteSpace(book.Author))
-            {
-                book.AuthorList.Add(book.Author);
-            }
-
-            result.Authors.AddRange(book.AuthorList.Where(a => !string.IsNullOrWhiteSpace(a)));
-
-            result.Isbn = book.Schema.Package.Metadata.Identifiers
-                .FirstOrDefault(i => string.Equals(i.Scheme, "ISBN", StringComparison.OrdinalIgnoreCase))?
-                .Identifier ?? string.Empty;
-
-            result.PageCount = EstimatePageCount(book);
-
-            SetCover(result, book);
-
-            return result;
+            return BuildMetadata(book, CancellationToken.None);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -74,6 +58,122 @@ public class EpubParser : IBookParser
                 description: $"Failed to parse EPUB metadata: {ex.Message}");
         }
     }
+
+    public ErrorOr<BookReadingStats> CountReadingStats(Stream stream, CancellationToken ct = default)
+    {
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+        }
+
+        try
+        {
+            if (EpubArchiveGuard.Validate(stream, ct) is { } archiveError)
+            {
+                return archiveError;
+            }
+
+            var book = EpubReader.ReadBook(stream, ReaderOptions);
+            if (book is null)
+            {
+                return Error.Failure(
+                    code: "BookMetadata.EpubParseFailed",
+                    description: "Failed to parse EPUB metadata: reader returned null.");
+            }
+
+            ct.ThrowIfCancellationRequested();
+            return new BookReadingStats(CountWords(book, ct), false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Error.Failure(
+                code: "BookMetadata.EpubParseFailed",
+                description: $"Failed to parse EPUB metadata: {ex.Message}");
+        }
+    }
+
+    private static ErrorOr<BookMetadata> BuildMetadata(EpubBook book, CancellationToken ct)
+    {
+        var result = new BookMetadata
+        {
+            Title = book.Title,
+            WordCount = CountWords(book, ct),
+            WordCountIsEstimated = false
+        };
+
+        if (book.AuthorList.Count == 0 && !string.IsNullOrWhiteSpace(book.Author))
+        {
+            book.AuthorList.Add(book.Author);
+        }
+
+        result.Authors.AddRange(book.AuthorList.Where(a => !string.IsNullOrWhiteSpace(a)));
+
+        result.Isbn = book.Schema.Package.Metadata.Identifiers
+            .FirstOrDefault(i => string.Equals(i.Scheme, "ISBN", StringComparison.OrdinalIgnoreCase))?
+            .Identifier ?? string.Empty;
+
+        result.PageCount = EstimatePageCount(book);
+
+        SetCover(result, book);
+
+        return result;
+    }
+
+    private static int CountWords(EpubBook book, CancellationToken ct)
+    {
+        long total = 0;
+
+        foreach (var file in book.Content.Html.Local)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(file.Content))
+            {
+                continue;
+            }
+
+            var text = ExtractVisibleText(file.Content);
+            total += WordTokenizer.CountWords(text, ct);
+
+            if (total > int.MaxValue)
+            {
+                return int.MaxValue;
+            }
+        }
+
+        return (int)total;
+    }
+
+    /// <summary>
+    /// Removes comments, script/style/noscript/head blocks with their contents,
+    /// replaces the remaining tags with spaces and decodes HTML entities.
+    /// </summary>
+    internal static string ExtractVisibleText(string html)
+    {
+        if (string.IsNullOrEmpty(html))
+        {
+            return string.Empty;
+        }
+
+        var text = CommentRegex().Replace(html, " ");
+        text = InvisibleElementRegex().Replace(text, " ");
+        text = TagRegex().Replace(text, " ");
+        return System.Net.WebUtility.HtmlDecode(text);
+    }
+
+    [GeneratedRegex("<!--.*?-->", RegexOptions.Singleline)]
+    private static partial Regex CommentRegex();
+
+    [GeneratedRegex("<(script|style|noscript|head)\\b[^>]*>.*?</\\1\\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex InvisibleElementRegex();
+
+    [GeneratedRegex("<[^>]*>", RegexOptions.Singleline)]
+    private static partial Regex TagRegex();
 
     private static void SetCover(BookMetadata result, EpubBook book)
     {

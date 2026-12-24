@@ -102,6 +102,8 @@ public class BookModule : ICarterModule
                 isbn,
                 fileId,
                 coverFileId,
+                metadata.WordCount,
+                metadata.WordCountIsEstimated,
                 tagIds,
                 userId,
                 ct);

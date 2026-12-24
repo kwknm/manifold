@@ -1,5 +1,7 @@
 ﻿using BookMetadata.Parsers;
 using BookMetadata.Tests.Unit.TestData;
+using System.IO.Compression;
+using System.Text;
 
 namespace BookMetadata.Tests.Unit;
 
@@ -62,6 +64,43 @@ public class Fb2ParserTests
         var result = _parser.Parse(new MemoryStream());
 
         Assert.True(result.IsError);
+    }
+
+    [Fact]
+    public void Parse_ReadsWindows1251Xml()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var xml = Fb2Builder.CreateXml("Война и мир", [("Лев", "Толстой")])
+            .Replace("encoding=\"utf-8\"", "encoding=\"windows-1251\"");
+        var bytes = Encoding.GetEncoding("windows-1251").GetBytes(xml);
+
+        var result = _parser.Parse(new MemoryStream(bytes));
+
+        Assert.False(result.IsError);
+        Assert.Equal("Война и мир", result.Value.Title);
+        Assert.Equal(["Лев Толстой"], result.Value.Authors);
+    }
+
+    [Fact]
+    public void Parse_ReadsWindows1251XmlInsideFb2Zip()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var xml = Fb2Builder.CreateXml("Зиповая книга", [("Анна", "Ли")])
+            .Replace("encoding=\"utf-8\"", "encoding=\"windows-1251\"");
+        var bytes = Encoding.GetEncoding("windows-1251").GetBytes(xml);
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry("book.fb2");
+            using var stream = entry.Open();
+            stream.Write(bytes);
+        }
+
+        var result = _parser.Parse(new MemoryStream(ms.ToArray()));
+
+        Assert.False(result.IsError);
+        Assert.Equal("Зиповая книга", result.Value.Title);
+        Assert.Equal(["Анна Ли"], result.Value.Authors);
     }
 
     [Fact]

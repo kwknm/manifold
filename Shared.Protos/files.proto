@@ -40,6 +40,7 @@ message PresignedUrlResponse {
   string url = 1;
   string file_name = 2;
   string content_type = 3;
+  int64 size_bytes = 4;
 }
 
 message PresignedUrlsRequest {

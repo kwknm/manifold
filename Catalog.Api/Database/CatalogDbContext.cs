@@ -8,6 +8,9 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options) : DbCo
     public DbSet<Book> Books => Set<Book>();
     public DbSet<Tag> Tags => Set<Tag>();
     public DbSet<Author> Authors => Set<Author>();
+    public DbSet<ReadingProgress> ReadingProgresses => Set<ReadingProgress>();
+    public DbSet<ReadingPlan> ReadingPlans => Set<ReadingPlan>();
+    public DbSet<ReadingPlanDay> ReadingPlanDays => Set<ReadingPlanDay>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

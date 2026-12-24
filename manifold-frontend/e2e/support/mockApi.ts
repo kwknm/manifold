@@ -1,0 +1,623 @@
+import type { Page, Route } from "@playwright/test"
+
+import type { BookFixture } from "../fixtures"
+import { localDateInTimeZone } from "../../src/lib/reading-plan-format"
+
+export type MockBook = BookFixture & {
+  id: string
+  title: string
+  authors: string[]
+}
+
+export type StoredServerProgress = {
+  locationType: "epub" | "pdf" | "fb2"
+  locationVersion: number
+  location: string
+  percent: number
+  status: "reading" | "finished"
+  updatedAt: string
+}
+
+type MockPlanConstraints = {
+  startDate: string
+  timeZone: string
+  deadline?: string | null
+  minutesByWeekday: number[]
+  dateOverrides: Array<{ date: string; minutes: number }>
+  wordsPerMinute: number
+}
+
+type MockPlanDay = {
+  date: string
+  plannedMinutes: number
+  plannedWords: number
+  startWord: number
+  endWord: number
+  fromPercent: number
+  toPercent: number
+  status: "done" | "overdue" | "today" | "upcoming"
+}
+
+type MockPlan = MockPlanConstraints & {
+  id: string
+  bookId: string
+  status: "active" | "completed"
+  deadline: string | null
+  finishDate: string
+  wordCount: number
+  wordCountIsEstimated: boolean
+  currentPercent: number
+  readWords: number
+  today: string
+  todayGoalWords: number
+  todayRemainingWords: number
+  days: MockPlanDay[]
+  createdAt: string
+  updatedAt: string
+  completedAt: string | null
+}
+
+type MockTodayPlanItem = {
+  planId: string
+  bookId: string
+  title: string
+  authors: string[]
+  coverUrl: null
+  today: string
+  timeZone: string
+  startDate: string
+  finishDate: string
+  deadline: string | null
+  wordsPerMinute: number
+  todayGoalWords: number
+  todayRemainingWords: number
+  todayGoalMinutes: number
+  todayRemainingMinutes: number
+}
+
+const addDays = (date: string, days: number) => {
+  const [year, month, day] = date.split("-").map(Number)
+  const value = new Date(Date.UTC(year, month - 1, day + days))
+  return value.toISOString().slice(0, 10)
+}
+
+const buildMockPlan = (
+  bookId: string,
+  constraints: MockPlanConstraints,
+  currentPercent: number,
+  isFinished: boolean
+): MockPlan => {
+  const wordCount = 12000
+  const today = new Date().toISOString().slice(0, 10)
+  const readWords = isFinished
+    ? wordCount
+    : Math.min(wordCount, Math.floor((wordCount * currentPercent) / 100))
+  const days: MockPlanDay[] = []
+  let remaining = wordCount - readWords
+  let boundary = readWords
+  let cursor = constraints.startDate
+  const deadline = constraints.deadline ?? null
+
+  while (remaining > 0 && days.length < 365 && cursor <= addDays(today, 364)) {
+    if (deadline && cursor > deadline) {
+      break
+    }
+    const weekdayIndex =
+      (new Date(`${cursor}T12:00:00.000Z`).getUTCDay() + 6) % 7
+    const override = constraints.dateOverrides.find(
+      (item) => item.date === cursor
+    )
+    const minutes = override?.minutes ?? constraints.minutesByWeekday[weekdayIndex]
+    if (minutes > 0) {
+      const plannedWords = Math.min(
+        minutes * constraints.wordsPerMinute,
+        remaining
+      )
+      const plannedMinutes = Math.ceil(plannedWords / constraints.wordsPerMinute)
+      const endWord = boundary + plannedWords
+      const status: MockPlanDay["status"] =
+        isFinished || readWords >= endWord
+          ? "done"
+          : cursor < today
+            ? "overdue"
+            : cursor === today
+              ? "today"
+              : "upcoming"
+      days.push({
+        date: cursor,
+        plannedMinutes,
+        plannedWords,
+        startWord: boundary,
+        endWord,
+        fromPercent: Math.round((boundary * 10000) / wordCount) / 100,
+        toPercent: Math.round((endWord * 10000) / wordCount) / 100,
+        status,
+      })
+      boundary = endWord
+      remaining -= plannedWords
+    }
+    cursor = addDays(cursor, 1)
+  }
+
+  const finishDate = days.at(-1)?.date ?? constraints.startDate
+  const todayDay = days.find((day) => day.date === today)
+  const timestamp = new Date().toISOString()
+
+  return {
+    id: `plan-${bookId}`,
+    bookId,
+    status: "active",
+    ...constraints,
+    deadline,
+    finishDate,
+    wordCount,
+    wordCountIsEstimated: false,
+    currentPercent,
+    readWords,
+    today,
+    todayGoalWords: todayDay?.plannedWords ?? 0,
+    todayRemainingWords: todayDay
+      ? Math.max(0, todayDay.endWord - readWords)
+      : 0,
+    days,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    completedAt: null,
+  }
+}
+
+export type MockApiState = {
+  books: Map<string, MockBook>
+  progress: Map<string, StoredServerProgress>
+  readingPlans: Map<string, MockPlan>
+  putBodies: Array<{
+    bookId: string
+    payload: {
+      locationType: string
+      locationVersion: number
+      location: string
+      percent: number | null
+      status: string
+    }
+  }>
+  refreshCount: number
+  storageRequests: string[]
+}
+
+const USER = {
+  id: "11111111-1111-1111-1111-111111111111",
+  email: "reader@example.com",
+  userName: "reader",
+}
+
+const json = async (route: Route, status: number, body: unknown) => {
+  await route.fulfill({
+    status,
+    contentType: "application/json",
+    body: JSON.stringify(body),
+  })
+}
+
+const isAuthorized = (route: Route) =>
+  route.request().headers()["authorization"] === "Bearer access-1"
+
+export async function installMockApi(
+  page: Page,
+  books: MockBook[]
+): Promise<MockApiState> {
+  const state: MockApiState = {
+    books: new Map(books.map((book) => [book.id, book])),
+    progress: new Map(),
+    readingPlans: new Map(),
+    putBodies: [],
+    refreshCount: 0,
+    storageRequests: [],
+  }
+
+  let timestampCounter = 0
+  const nextTimestamp = () =>
+    new Date(Date.UTC(2026, 11, 23, 12, 0, timestampCounter++)).toISOString()
+
+  await page.route("**/api/auth/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+
+    if (path.endsWith("/auth/refresh")) {
+      state.refreshCount += 1
+      await json(route, 200, {
+        accessToken: "access-1",
+        refreshToken: "refresh-1",
+        accessTokenExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        refreshTokenExpiresAt: new Date(
+          Date.now() + 30 * 24 * 3600_000
+        ).toISOString(),
+      })
+      return
+    }
+
+    if (path.endsWith("/auth/me")) {
+      if (!isAuthorized(route)) {
+        await json(route, 401, { title: "expired" })
+        return
+      }
+      await json(route, 200, USER)
+      return
+    }
+
+    await json(route, 404, { title: "not found" })
+  })
+
+  await page.route("**/api/catalog/**", async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const path = url.pathname
+
+    if (!isAuthorized(route)) {
+      await json(route, 401, { title: "expired" })
+      return
+    }
+
+    if (path.endsWith("/books/continue-reading")) {
+      const items = Array.from(state.progress.entries())
+        .filter(([, progress]) => progress.status === "reading")
+        .map(([bookId, progress]) => {
+          const book = state.books.get(bookId)
+          if (!book) {
+            return null
+          }
+          return {
+            id: book.id,
+            title: book.title,
+            authors: book.authors,
+            coverUrl: null,
+            percent: progress.percent,
+            updatedAt: progress.updatedAt,
+          }
+        })
+        .filter((item) => item !== null)
+      await json(route, 200, items)
+      return
+    }
+
+    if (path.endsWith("/books/plans/today")) {
+      const items: MockTodayPlanItem[] = []
+
+      for (const plan of state.readingPlans.values()) {
+        if (plan.status !== "active") {
+          continue
+        }
+
+        const book = state.books.get(plan.bookId)
+        if (!book) {
+          continue
+        }
+
+        const today = localDateInTimeZone(plan.timeZone)
+        const progress = state.progress.get(plan.bookId)
+        const readWords =
+          progress?.status === "finished"
+            ? plan.wordCount
+            : Math.min(
+                plan.wordCount,
+                Math.max(
+                  0,
+                  Math.floor((plan.wordCount * (progress?.percent ?? 0)) / 100)
+                )
+              )
+
+        if (progress?.status === "finished" || readWords >= plan.wordCount) {
+          plan.status = "completed"
+          plan.completedAt = new Date().toISOString()
+          continue
+        }
+
+        const todayDay = plan.days.find((day) => day.date === today)
+        const todayGoalWords = todayDay?.plannedWords ?? 0
+        const todayRemainingWords = todayDay
+          ? Math.max(0, todayDay.endWord - Math.min(readWords, plan.wordCount))
+          : 0
+        const todayGoalMinutes = todayDay?.plannedMinutes ?? 0
+        const todayRemainingMinutes = Math.ceil(
+          todayRemainingWords / Math.max(1, plan.wordsPerMinute)
+        )
+
+        items.push({
+          planId: plan.id,
+          bookId: plan.bookId,
+          title: book.title,
+          authors: book.authors,
+          coverUrl: null,
+          today,
+          timeZone: plan.timeZone,
+          startDate: plan.startDate,
+          finishDate: plan.finishDate,
+          deadline: plan.deadline,
+          wordsPerMinute: plan.wordsPerMinute,
+          todayGoalWords,
+          todayRemainingWords,
+          todayGoalMinutes,
+          todayRemainingMinutes,
+        })
+      }
+
+      items.sort((a, b) => {
+        if (a.finishDate !== b.finishDate) {
+          return a.finishDate < b.finishDate ? -1 : 1
+        }
+        if (a.title !== b.title) {
+          return a.title < b.title ? -1 : 1
+        }
+        if (a.bookId === b.bookId) {
+          return 0
+        }
+        return a.bookId < b.bookId ? -1 : 1
+      })
+
+      await json(route, 200, {
+        todayGoalWords: items.reduce(
+          (sum, item) => sum + item.todayGoalWords,
+          0
+        ),
+        todayRemainingWords: items.reduce(
+          (sum, item) => sum + item.todayRemainingWords,
+          0
+        ),
+        todayGoalMinutes: items.reduce(
+          (sum, item) => sum + item.todayGoalMinutes,
+          0
+        ),
+        todayRemainingMinutes: items.reduce(
+          (sum, item) => sum + item.todayRemainingMinutes,
+          0
+        ),
+        items,
+      })
+      return
+    }
+
+    if (path.endsWith("/books/my")) {
+      const items = Array.from(state.books.values()).map((book) => ({
+        id: book.id,
+        title: book.title,
+        authors: book.authors,
+        isbn: null,
+        coverUrl: null,
+        tags: [],
+        userId: USER.id,
+      }))
+      await json(route, 200, {
+        items,
+        page: 1,
+        pageSize: 20,
+        totalCount: items.length,
+        totalPages: 1,
+        hasNextPage: false,
+      })
+      return
+    }
+
+    const volumeMatch = /\/books\/([^/]+)\/reading-volume$/.exec(path)
+    if (volumeMatch) {
+      const book = state.books.get(volumeMatch[1])
+      if (!book) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      await json(route, 200, {
+        state: "ready",
+        wordCount: 12000,
+        wordCountIsEstimated: false,
+        retryAfterSeconds: null,
+      })
+      return
+    }
+
+    const previewMatch = /\/books\/([^/]+)\/plan\/preview$/.exec(path)
+    if (previewMatch && request.method() === "POST") {
+      const bookId = previewMatch[1]
+      const constraints = request.postDataJSON() as MockPlanConstraints
+      const progress = state.progress.get(bookId)
+      const plan = buildMockPlan(
+        bookId,
+        constraints,
+        progress?.percent ?? 0,
+        progress?.status === "finished"
+      )
+      const shortfall = Math.max(
+        0,
+        constraints.deadline && plan.finishDate > constraints.deadline
+          ? plan.wordCount / constraints.wordsPerMinute
+          : 0
+      )
+      await json(route, 200, {
+        feasible: shortfall === 0,
+        reason: shortfall > 0 ? "deadline" : null,
+        finishDate: shortfall === 0 ? plan.finishDate : null,
+        projectedFinishDate: shortfall > 0 ? plan.finishDate : null,
+        days: plan.days,
+        totalMinutes: plan.days.reduce((sum, day) => sum + day.plannedMinutes, 0),
+        totalWords: plan.days.reduce((sum, day) => sum + day.plannedWords, 0),
+        shortfallMinutes: shortfall > 0 ? Math.ceil(shortfall) : null,
+        suggestedExtraMinutesPerDay: shortfall > 0 ? 10 : null,
+        warnings: [],
+      })
+      return
+    }
+
+    const recalcMatch = /\/books\/([^/]+)\/plan\/recalculate$/.exec(path)
+    if (recalcMatch && request.method() === "POST") {
+      const bookId = recalcMatch[1]
+      const existing = state.readingPlans.get(bookId)
+      if (!existing) {
+        await json(route, 404, { title: "Plan not found" })
+        return
+      }
+      const progress = state.progress.get(bookId)
+      const updated = buildMockPlan(
+        bookId,
+        existing,
+        progress?.percent ?? 0,
+        progress?.status === "finished"
+      )
+      state.readingPlans.set(bookId, updated)
+      await json(route, 200, updated)
+      return
+    }
+
+    const planMatch = /\/books\/([^/]+)\/plan$/.exec(path)
+    if (planMatch) {
+      const bookId = planMatch[1]
+
+      if (request.method() === "GET") {
+        const plan = state.readingPlans.get(bookId)
+        if (!plan) {
+          await route.fulfill({ status: 204, body: "" })
+          return
+        }
+        await json(route, 200, plan)
+        return
+      }
+
+      if (request.method() === "PUT") {
+        const constraints = request.postDataJSON() as MockPlanConstraints
+        const progress = state.progress.get(bookId)
+        const plan = buildMockPlan(
+          bookId,
+          constraints,
+          progress?.percent ?? 0,
+          progress?.status === "finished"
+        )
+        state.readingPlans.set(bookId, plan)
+        await json(route, 200, plan)
+        return
+      }
+
+      if (request.method() === "DELETE") {
+        state.readingPlans.delete(bookId)
+        await route.fulfill({ status: 204, body: "" })
+        return
+      }
+    }
+
+    const progressMatch = /\/books\/([^/]+)\/progress$/.exec(path)
+    if (progressMatch) {
+      const bookId = progressMatch[1]
+      const method = request.method()
+
+      if (method === "GET") {
+        const progress = state.progress.get(bookId)
+        if (!progress) {
+          await route.fulfill({ status: 204, body: "" })
+          return
+        }
+        await json(route, 200, progress)
+        return
+      }
+
+      if (method === "PUT") {
+        const payload = request.postDataJSON() as MockApiState["putBodies"][number]["payload"]
+        state.putBodies.push({ bookId, payload })
+        const stored: StoredServerProgress = {
+          locationType: payload.locationType as StoredServerProgress["locationType"],
+          locationVersion: payload.locationVersion,
+          location: payload.location,
+          percent: payload.percent ?? state.progress.get(bookId)?.percent ?? 0,
+          status: payload.status as StoredServerProgress["status"],
+          updatedAt: nextTimestamp(),
+        }
+        state.progress.set(bookId, stored)
+        await json(route, 200, stored)
+        return
+      }
+
+      if (method === "DELETE") {
+        state.progress.delete(bookId)
+        await route.fulfill({ status: 204, body: "" })
+        return
+      }
+    }
+
+    const fileMatch = /\/books\/([^/]+)\/file$/.exec(path)
+    if (fileMatch) {
+      const book = state.books.get(fileMatch[1])
+      if (!book) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      await json(route, 200, {
+        url: `http://localhost:8333/books/${book.id}/${book.fileName}?X-Amz-Signature=mock`,
+        fileName: book.fileName,
+        contentType: book.contentType,
+        sizeBytes: book.bytes.byteLength,
+      })
+      return
+    }
+
+    const bookMatch = /\/books\/([^/]+)$/.exec(path)
+    if (bookMatch) {
+      const book = state.books.get(bookMatch[1])
+      if (!book) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      await json(route, 200, {
+        id: book.id,
+        title: book.title,
+        authors: book.authors,
+        isbn: null,
+        coverUrl: null,
+        tags: [],
+        userId: USER.id,
+      })
+      return
+    }
+
+    await json(route, 404, { title: "not found" })
+  })
+
+  await page.route("http://localhost:8333/**", async (route) => {
+    const request = route.request()
+    state.storageRequests.push(request.url())
+    const headers = {
+      "Access-Control-Allow-Origin": "http://localhost:4173",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range, Content-Type",
+      "Access-Control-Expose-Headers": "Content-Length, ETag",
+    }
+
+    if (request.method() === "OPTIONS") {
+      await route.fulfill({ status: 204, headers, body: "" })
+      return
+    }
+
+    const path = new URL(request.url()).pathname
+    const match = /\/books\/([^/]+)\//.exec(path)
+    const book = match ? state.books.get(match[1]) : undefined
+
+    if (!book) {
+      await route.fulfill({
+        status: 404,
+        headers,
+        contentType: "text/plain",
+        body: "not found",
+      })
+      return
+    }
+
+    await route.fulfill({
+      status: 200,
+      headers: {
+        ...headers,
+        "Content-Type": book.contentType,
+        "Content-Length": String(book.bytes.byteLength),
+        "Accept-Ranges": "bytes",
+      },
+      body: Buffer.from(book.bytes),
+    })
+  })
+
+  await page.addInitScript(() => {
+    localStorage.setItem("manifold:refresh-token", "refresh-1")
+  })
+
+  return state
+}

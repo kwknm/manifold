@@ -1,0 +1,47 @@
+export const READER_MESSAGES = {
+  read: "Read",
+  contents: "Contents",
+  settings: "Settings",
+  backToBook: "Back to book",
+  retry: "Retry",
+  prevPage: "Previous page",
+  nextPage: "Next page",
+  closePanels: "Close panel",
+  markFinished: "Mark as finished",
+  markReading: "Mark as reading",
+  resetProgress: "Reset progress",
+  resetProgressConfirmTitle: "Reset reading progress?",
+  resetProgressConfirmBody: "Your saved position for this book will be removed.",
+  confirm: "Confirm",
+  cancel: "Cancel",
+  saved: "Progress saved",
+  saving: "Saving progress…",
+  savedOffline: "Saved locally (offline)",
+  openLargeFile: "Open file",
+  largeFileTitle: "Large file",
+  largeFileBodyPrefix:
+    "This file is large and will be downloaded in full into browser memory.",
+  bookNotFound: "Book not found.",
+  fileUnavailable: "The book file is unavailable in storage.",
+  networkOrCors:
+    "Could not load the book file. Check your connection or storage access settings.",
+  truncatedDownload: "The file download was incomplete. Please try again.",
+  presignedExpired:
+    "The download link expired and could not be refreshed. Please try again.",
+  unsupportedFormat: "This format is not enabled in the reader yet.",
+  epubCorrupt: "This EPUB file is damaged or is not a valid EPUB book.",
+  pdfCorrupt:
+    "This PDF file could not be opened. It may be damaged or unsupported.",
+  pdfPassword:
+    "This PDF is password-protected. Password-protected PDFs are not supported yet.",
+  fb2Corrupt: "This FB2 file is damaged or not valid XML.",
+  fb2NotFb2: "This file is not an FB2 book.",
+  fb2ArchiveCorrupt: "The FB2 archive is damaged or has an unsupported format.",
+  fb2EntryMissing: "The archive does not contain a .fb2 file.",
+  fb2TooManyEntries: "Too many entries in the FB2 archive (limit 512).",
+  fb2TooLarge:
+    "The uncompressed book is too large to read in the browser (limit 64 MB).",
+  encodingUnsupported: "This book encoding is not supported by your browser.",
+  noteNotFound: "Note text is unavailable.",
+  conflictSynced: "Reading position updated from another device.",
+} as const

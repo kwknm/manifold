@@ -53,6 +53,33 @@ public static class CatalogErrors
             description: "Note not found.");
     }
 
+    public static class Review
+    {
+        public static Error NotFound => Error.NotFound(
+            code: "Review.NotFound",
+            description: "Review not found.");
+
+        public static Error AlreadyExists => Error.Conflict(
+            code: "Review.AlreadyExists",
+            description: "A review for this book already exists.");
+
+        public static Error InvalidQuotes => Error.Validation(
+            code: "Review.InvalidQuotes",
+            description: "One or more quotes were not found in this book or do not contain a quote.");
+
+        public static Error FailedToCreate => Error.Failure(
+            code: "Review.FailedToCreate",
+            description: "Failed to create review.");
+
+        public static Error FailedToUpdate => Error.Failure(
+            code: "Review.FailedToUpdate",
+            description: "Failed to update review.");
+
+        public static Error FailedToSetLike => Error.Failure(
+            code: "Review.FailedToSetLike",
+            description: "Failed to update review like.");
+    }
+
     public static class Tag
     {
         public static Error FailedToCreate => Error.Failure(

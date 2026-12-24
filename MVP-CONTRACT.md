@@ -23,6 +23,7 @@
 | Персональный каталог книг | Реализовано | CRUD; стабильная пагинация; изоляция по пользователю |
 | Онлайн-читалка и прогресс чтения | Реализовано (расширение MVP по задаче владельца) | EPUB, PDF, FB2 в браузере по presigned URL; прогресс в `Catalog.Api` |
 | Закладки и заметки | Реализовано (расширение MVP по задаче владельца) | Позиции, цитаты с подсветкой, комментарии в `Catalog.Api`, CRUD с изоляцией по пользователю |
+| Публичные рецензии | Реализовано (расширение MVP по задаче владельца) | 1 рецензия пользователя на книгу, оценка 0.5–5 (0.5), лайки, свои цитаты, лента для всех вошедших пользователей с userName автора рецензии, обложкой и названием — без доступа к файлу книги |
 | Теги (цветные) | Реализовано | CRUD; уникальность имени в рамках пользователя; привязка к книгам |
 | Загрузка EPUB, FB2, PDF | Реализовано | Один файл за запрос; проверка типа и размера; контролируемые ошибки |
 | Извлечение метаданных | Реализовано | Title, авторы, ISBN, обложка, количество страниц |
@@ -44,7 +45,7 @@
 | Override-поля `Title`/`Author`/`Isbn` при загрузке | Решение владельца (D-01); пример загрузки в README уже приведён в соответствие |
 | Password reset, email verification, MFA, OAuth/OIDC | Требуют внешней инфраструктуры (email, identity provider) и не заявлены как функция MVP |
 | Роли, админ-панель, модерация | Нет требований |
-| Публичные библиотеки, sharing книг | Нет требований |
+| Публичные библиотеки, sharing файлов/чтение чужих книг | Публичные библиотеки, sharing файлов/чтение чужих книг — вне MVP; публичные рецензии раскрывают только title/cover и userName автора рецензии, перенесены в объём задачи владельца |
 | Полнотекстовый поиск, рекомендации | Достаточно подстрочного поиска по title/author |
 | Полки, коллекции | Вне MVP; закладки, заметки и аннотации перенесены в объём задачи владельца |
 | Импорт из внешних каталогов, конвертация форматов | Нет требований |
@@ -642,3 +643,32 @@ remainingWords = wordCount - readWords
 - Закладка — базовый `ReaderLocation`: `{ "type": "epub", "cfi": "..." }`, `{ "type": "pdf", "page": N }`, `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R }`.
 - Заметка добавляет якорь диапазона: EPUB — range CFI `{ "type": "epub", "cfi": "..." }`; PDF — `{ "type": "pdf", "page": N, "start": S, "end": E }` (символьные смещения в конкатенации `Text`-узлов `.textLayer`, `end > start`, не зависят от зума); FB2 — `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R, "start": S, "end": E }` (смещения от начала текста `section[data-section-index="I"]`, `end > start`).
 - При переходе к заметке сначала используется точный диапазон, при его недоступности — базовая позиция. Позиция в читалке сохраняется как пользовательская навигация.
+
+---
+
+## 18. Рецензии
+
+Рецензии живут в `Catalog.Api` и `catalog-db` (без нового сервиса, БД и proto). Три таблицы:
+
+- `Reviews`: `Id uuid PK`, `UserId uuid`, `BookId uuid FK → Books ON DELETE CASCADE`, `AuthorName varchar(64) NOT NULL`, `Content varchar(4000) NOT NULL`, `Rating numeric(2,1) NOT NULL`, `CreatedAt timestamptz`, `UpdatedAt timestamptz`; уникальный индекс `IX_Reviews_UserId_BookId`, индекс ленты `IX_Reviews_CreatedAt_Id`.
+- `ReviewLikes`: `Id uuid PK`, `ReviewId uuid FK → Reviews ON DELETE CASCADE`, `UserId uuid`, `CreatedAt timestamptz`; уникальный индекс `IX_ReviewLikes_ReviewId_UserId`.
+- `ReviewQuotes`: составной PK `(ReviewId, BookNoteId)` без снимка текста; `ReviewId uuid FK → Reviews ON DELETE CASCADE`, `BookNoteId uuid FK → BookNotes ON DELETE CASCADE`, индекс `IX_ReviewQuotes_BookNoteId`.
+
+Инварианты и валидация:
+- Одна рецензия пользователя на книгу его библиотеки (`(UserId, BookId)`); владение книгой проверяется до создания/чтения своей рецензии. Параллельные `POST` дают один `201` и один `409` с `code: "Review.AlreadyExists"`.
+- `Content` ≤4000 символов (длина проверяется до trim), непустой после trim, сохраняется trimmed. `Rating` — `0.5…5.0` с шагом `0.5`.
+- `QuoteNoteIds` — только свои заметки той же книги с непустым `Quote`; `null`/`[]` при `PUT` очищает цитаты; дубликаты GUID дедуплицируются. Нарушение — `400` с `code: "Review.InvalidQuotes"`.
+- `AuthorName` — снимок `userName` из JWT claim `ClaimTypes.Name`/`unique_name` при создании (не из тела запроса, не меняется на `PUT`).
+- `ReviewQuotes` хранит только связь: публичный текст цитаты читается через join на актуальную `BookNotes.Quote != null`. Правка цитаты в заметке сразу видна в рецензии; удаление заметки или очистка её `Quote` снимает цитату; удаление книги каскадно удаляет рецензию, лайки и связи цитат (PostgreSQL поддерживает несколько cascade-путей к `ReviewQuotes`).
+
+Публичный ответ `ReviewResponse`: `id`, `bookTitle`, `coverUrl` (presigned URL только для `CoverFileId`, batch `GetPresignedUrlsAsync`; при сбое Storage — `null` без ошибки запроса), `authorName` (публичный для всех), `content`, `rating`, `quotes`, `likesCount`, `isLikedByMe`, `isMine`, `createdAt`, `updatedAt`. Поля `bookId` и `quoteNoteIds` заполнены только при `IsMine == true`, иначе `null` и `[]`; при `IsMine` списки `quotes` и `quoteNoteIds` параллельны (сортировка по `BookNoteId ASC`). Никогда не отдаются `email`, `userId` автора, `fileId`/`fileName`/`contentType`/`coverFileId`/`isbn`/`authors`, а также `comment` и `location` заметок.
+
+Эндпоинты (через gateway `/api/catalog`, все `RequireAuthorization`; лента публична для всех вошедших пользователей, но не анонимна):
+- `GET /reviews` — пагинация `page`/`pageSize` (clamp `1…10000`/`1…100`), сортировка `CreatedAt DESC, Id DESC`.
+- `GET /books/{bookId}/review` — своя рецензия `200` или `204`; чужая/несуществующая книга — `404 Book.NotFound`.
+- `POST /books/{bookId}/review` — `201`; ошибки `400` (`errors`/`Review.InvalidQuotes`), `404`, `409 Review.AlreadyExists`.
+- `PUT /reviews/{reviewId}` — полная замена `content`/`rating`/`quoteNoteIds`; `200`, `400`, `404 Review.NotFound` для чужой/несуществующей; `CreatedAt`, `BookId`, `UserId`, `AuthorName` не меняются; набор цитат заменяется атомарно в явной транзакции (`ExecuteDeleteAsync` + `AddRange`), при ошибке транзакция откатывается до SQL-перепроверок в `catch` (не допускается `25P02`), FK-ошибка `23503` → `400 Review.InvalidQuotes`.
+- `DELETE /reviews/{reviewId}` — `204` только владельцу, `404` иначе; лайки и цитаты удаляются каскадом.
+- `PUT/DELETE /reviews/{reviewId}/like` — идемпотентно, `200 { likesCount, isLikedByMe }`; лайкать можно любую рецензию, включая свою; гонка `PUT` разрешается уникальным индексом без `409`/`500`; `404 Review.NotFound` для несуществующей.
+
+Изоляция книг не ослаблена: `GET /books/{id}`, `/file`, `/notes` по-прежнему возвращают `404` для чужого `BookId` (инвариант §3.1 п.4); изоляция чужих рецензий от книги обеспечивается тем, что API рецензий не раскрывает `fileId` и не даёт ссылок на чтение/скачивание.

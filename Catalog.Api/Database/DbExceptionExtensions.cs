@@ -14,6 +14,8 @@ public static class DbExceptionExtensions
     public const string AuthorNameIndexName = "IX_Authors_UserId_NormalizedName";
     public const string ReadingProgressUserBookIndexName = "IX_ReadingProgress_UserId_BookId";
     public const string ReadingPlanActiveIndexName = "IX_ReadingPlans_UserId_BookId_Active";
+    public const string ReviewUserBookIndexName = "IX_Reviews_UserId_BookId";
+    public const string ReviewLikeReviewUserIndexName = "IX_ReviewLikes_ReviewId_UserId";
 
     /// <summary>
     /// Detects a unique violation on a specific constraint. The constraint is named by the

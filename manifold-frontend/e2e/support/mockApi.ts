@@ -30,6 +30,22 @@ export type MockBookNote = {
   updatedAt: string
 }
 
+export type MockReviewRecord = {
+  id: string
+  bookId: string
+  ownerUserId?: string
+  authorName: string
+  content: string
+  rating: number
+  quoteNoteIds: string[]
+  foreignQuoteTexts?: string[]
+  bookTitleOverride?: string
+  coverUrlOverride?: string | null
+  createdAt: string
+  updatedAt: string
+  likesByUserIds: string[]
+}
+
 export type StoredServerProgress = {
   locationType: "epub" | "pdf" | "fb2"
   locationVersion: number
@@ -203,6 +219,7 @@ export type MockApiState = {
   }>
   bookmarks: Map<string, MockBookmark[]>
   bookNotes: Map<string, MockBookNote[]>
+  reviews: MockReviewRecord[]
   refreshCount: number
   storageRequests: string[]
 }
@@ -235,6 +252,7 @@ export async function installMockApi(
     putBodies: [],
     bookmarks: new Map(),
     bookNotes: new Map(),
+    reviews: [],
     refreshCount: 0,
     storageRequests: [],
   }
@@ -489,6 +507,321 @@ export async function installMockApi(
       if (request.method() === "DELETE") {
         list.splice(index, 1)
         state.bookNotes.set(bookId, list)
+        await route.fulfill({ status: 204, body: "" })
+        return
+      }
+    }
+
+    const reviewRatingValid = (rating: unknown): rating is number =>
+      typeof rating === "number" &&
+      rating >= 0.5 &&
+      rating <= 5 &&
+      (rating * 2) % 1 === 0
+
+    const reviewValidationErrors = (body: Record<string, unknown>) => {
+      const errors: Record<string, string[]> = {}
+      const content = body.content
+      if (
+        typeof content !== "string" ||
+        content.length === 0 ||
+        content.length > 4000 ||
+        content.trim().length === 0
+      ) {
+        errors.Content = ["Content must not be empty or whitespace."]
+      }
+      if (!reviewRatingValid(body.rating)) {
+        errors.Rating = ["Rating must be between 0.5 and 5 in steps of 0.5."]
+      }
+      return {
+        errors,
+        content: typeof content === "string" ? content.trim() : "",
+        rating: typeof body.rating === "number" ? body.rating : 0,
+      }
+    }
+
+    const resolveReviewQuoteIds = (bookId: string, raw: unknown) => {
+      const requested = Array.isArray(raw)
+        ? raw.filter((value): value is string => typeof value === "string")
+        : []
+      const unique = Array.from(new Set(requested))
+      const notes = state.bookNotes.get(bookId) ?? []
+      const byId = new Map(notes.map((note) => [note.id, note]))
+      const ids = unique.filter((id) => {
+        const note = byId.get(id)
+        return (
+          note !== undefined &&
+          typeof note.quote === "string" &&
+          note.quote.trim() !== ""
+        )
+      })
+      return { ids, invalid: ids.length !== unique.length }
+    }
+
+    const toMockReviewDto = (record: MockReviewRecord) => {
+      const isMine = (record.ownerUserId ?? USER.id) === USER.id
+      let bookTitle: string
+      let coverUrl: string | null
+      let quotes: string[]
+      let quoteNoteIds: string[]
+
+      if (isMine) {
+        const notes = state.bookNotes.get(record.bookId) ?? []
+        const byId = new Map(notes.map((note) => [note.id, note]))
+        const resolvedIds = record.quoteNoteIds.filter((id) => {
+          const note = byId.get(id)
+          return (
+            note !== undefined &&
+            typeof note.quote === "string" &&
+            note.quote.trim() !== ""
+          )
+        })
+        quoteNoteIds = resolvedIds
+        quotes = resolvedIds.map((id) => byId.get(id)!.quote ?? "")
+        bookTitle = state.books.get(record.bookId)?.title ?? ""
+        coverUrl = record.coverUrlOverride ?? null
+      } else {
+        quotes = record.foreignQuoteTexts ?? []
+        quoteNoteIds = []
+        bookTitle = record.bookTitleOverride ?? ""
+        coverUrl = record.coverUrlOverride ?? null
+      }
+
+      return {
+        id: record.id,
+        bookId: isMine ? record.bookId : null,
+        bookTitle,
+        coverUrl,
+        authorName: record.authorName,
+        content: record.content,
+        rating: record.rating,
+        quotes,
+        quoteNoteIds,
+        likesCount: record.likesByUserIds.length,
+        isLikedByMe: record.likesByUserIds.includes(USER.id),
+        isMine,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      }
+    }
+
+    if (/\/reviews$/.test(path) && request.method() === "GET") {
+      const pageRaw = Number(url.searchParams.get("page") ?? 1)
+      const pageSizeRaw = Number(url.searchParams.get("pageSize") ?? 20)
+      const pageNum = Math.min(
+        10_000,
+        Math.max(1, Number.isFinite(pageRaw) ? Math.trunc(pageRaw) : 1)
+      )
+      const pageSize = Math.min(
+        100,
+        Math.max(1, Number.isFinite(pageSizeRaw) ? Math.trunc(pageSizeRaw) : 20)
+      )
+      const sorted = [...state.reviews].sort((a, b) => {
+        if (a.createdAt !== b.createdAt) {
+          return a.createdAt < b.createdAt ? 1 : -1
+        }
+        if (a.id === b.id) {
+          return 0
+        }
+        return a.id < b.id ? 1 : -1
+      })
+      const totalCount = sorted.length
+      const start = (pageNum - 1) * pageSize
+      const items = sorted
+        .slice(start, start + pageSize)
+        .map(toMockReviewDto)
+      await json(route, 200, {
+        items,
+        page: pageNum,
+        pageSize,
+        totalCount,
+        totalPages: Math.ceil(totalCount / pageSize),
+        hasNextPage: pageNum * pageSize < totalCount,
+      })
+      return
+    }
+
+    const reviewForBookMatch = /\/books\/([^/]+)\/review$/.exec(path)
+    if (reviewForBookMatch) {
+      const bookId = reviewForBookMatch[1]
+      const method = request.method()
+
+      if (!state.books.has(bookId)) {
+        await json(route, 404, {
+          title: "Book not found",
+          status: 404,
+          code: "Book.NotFound",
+          detail: "Book not found.",
+        })
+        return
+      }
+
+      if (method === "GET") {
+        const own = state.reviews.find(
+          (record) =>
+            record.bookId === bookId &&
+            (record.ownerUserId ?? USER.id) === USER.id
+        )
+        if (!own) {
+          await route.fulfill({ status: 204, body: "" })
+          return
+        }
+        await json(route, 200, toMockReviewDto(own))
+        return
+      }
+
+      if (method === "POST") {
+        const exists = state.reviews.some(
+          (record) =>
+            record.bookId === bookId &&
+            (record.ownerUserId ?? USER.id) === USER.id
+        )
+        if (exists) {
+          await json(route, 409, {
+            title: "Conflict",
+            status: 409,
+            code: "Review.AlreadyExists",
+            detail: "A review for this book already exists.",
+          })
+          return
+        }
+
+        const body = request.postDataJSON() as Record<string, unknown>
+        const validation = reviewValidationErrors(body)
+        if (Object.keys(validation.errors).length > 0) {
+          await json(route, 400, {
+            title: "One or more validation errors occurred.",
+            status: 400,
+            errors: validation.errors,
+          })
+          return
+        }
+
+        const quotes = resolveReviewQuoteIds(bookId, body.quoteNoteIds)
+        if (quotes.invalid) {
+          await json(route, 400, {
+            title: "Review.InvalidQuotes",
+            status: 400,
+            code: "Review.InvalidQuotes",
+            detail:
+              "One or more quotes were not found in this book or do not contain a quote.",
+          })
+          return
+        }
+
+        const timestamp = nextTimestamp()
+        const created: MockReviewRecord = {
+          id: `review-${++entitySeq}`,
+          bookId,
+          ownerUserId: USER.id,
+          authorName: USER.userName,
+          content: validation.content,
+          rating: validation.rating,
+          quoteNoteIds: quotes.ids,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          likesByUserIds: [],
+        }
+        state.reviews.push(created)
+        await json(route, 201, toMockReviewDto(created))
+        return
+      }
+    }
+
+    const reviewLikeMatch = /\/reviews\/([^/]+)\/like$/.exec(path)
+    if (reviewLikeMatch) {
+      const reviewId = reviewLikeMatch[1]
+      const record = state.reviews.find((item) => item.id === reviewId)
+      if (!record) {
+        await json(route, 404, {
+          title: "Review.NotFound",
+          status: 404,
+          code: "Review.NotFound",
+          detail: "Review not found.",
+        })
+        return
+      }
+
+      if (request.method() === "PUT") {
+        if (!record.likesByUserIds.includes(USER.id)) {
+          record.likesByUserIds.push(USER.id)
+        }
+        await json(route, 200, {
+          likesCount: record.likesByUserIds.length,
+          isLikedByMe: true,
+        })
+        return
+      }
+
+      if (request.method() === "DELETE") {
+        record.likesByUserIds = record.likesByUserIds.filter(
+          (userId) => userId !== USER.id
+        )
+        await json(route, 200, {
+          likesCount: record.likesByUserIds.length,
+          isLikedByMe: false,
+        })
+        return
+      }
+    }
+
+    const reviewItemMatch = /\/reviews\/([^/]+)$/.exec(path)
+    if (reviewItemMatch) {
+      const reviewId = reviewItemMatch[1]
+      const index = state.reviews.findIndex(
+        (record) =>
+          record.id === reviewId &&
+          (record.ownerUserId ?? USER.id) === USER.id
+      )
+
+      if (index < 0) {
+        await json(route, 404, {
+          title: "Review.NotFound",
+          status: 404,
+          code: "Review.NotFound",
+          detail: "Review not found.",
+        })
+        return
+      }
+
+      if (request.method() === "PUT") {
+        const body = request.postDataJSON() as Record<string, unknown>
+        const validation = reviewValidationErrors(body)
+        if (Object.keys(validation.errors).length > 0) {
+          await json(route, 400, {
+            title: "One or more validation errors occurred.",
+            status: 400,
+            errors: validation.errors,
+          })
+          return
+        }
+
+        const record = state.reviews[index]
+        const quotes = resolveReviewQuoteIds(record.bookId, body.quoteNoteIds)
+        if (quotes.invalid) {
+          await json(route, 400, {
+            title: "Review.InvalidQuotes",
+            status: 400,
+            code: "Review.InvalidQuotes",
+            detail:
+              "One or more quotes were not found in this book or do not contain a quote.",
+          })
+          return
+        }
+
+        const updated: MockReviewRecord = {
+          ...record,
+          content: validation.content,
+          rating: validation.rating,
+          quoteNoteIds: quotes.ids,
+          updatedAt: nextTimestamp(),
+        }
+        state.reviews[index] = updated
+        await json(route, 200, toMockReviewDto(updated))
+        return
+      }
+
+      if (request.method() === "DELETE") {
+        state.reviews.splice(index, 1)
         await route.fulfill({ status: 204, body: "" })
         return
       }

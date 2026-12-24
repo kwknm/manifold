@@ -16,6 +16,7 @@ Manifold is an e-book library with a .NET microservice backend and a browser fro
 - **Reading progress**: position, percentage and `reading`/`finished` status saved in `catalog-db`; "Continue reading" section in the library
 - **Reading plans**: day-by-day schedule from available minutes, date exceptions, reading speed and optional deadline; preview with deficit and extra-minutes suggestion, active plan card, recalc of today/future days from current progress, automatic closing when the book is finished; volume in words is computed on upload or in background for old books (EPUB/FB2 exact, PDF estimated at 250 words per page); a **Today** widget on the library home screen aggregates today's goal and remaining words across all active plans with a per-book breakdown
 - **Bookmarks and notes**: one-click bookmarks of the current position; text selections become quotes with inline highlights in EPUB, FB2 and PDF (PDF renders a pdf.js `TextLayer` over the canvas) plus optional comments; right-side `Bookmarks & notes` panel with jump/edit/delete; stored per user in `Catalog.Api` and removed with the book
+- **Public reviews**: each user can leave one review per book from their own library, with a `0.5–5` rating in `0.5` steps, text and selected own quotes; the shared feed (`/reviews`) is visible to all signed-in users and shows the reviewer's `userName`, cover, title, review, rating and chosen quotes — never the book file, email/userId or note comments/locations; idempotent likes, owner edit/delete, cascade on book deletion; React SPA: `/reviews` page and a `Your review` section on the book page
 - **Media security**: book scripts are disabled (sandbox + CSP), external resources/links are stripped, production build ships a strict CSP
 - **JWT authentication** with refresh tokens and PBKDF2 password hashing
 
@@ -81,7 +82,7 @@ Only the gateway (port 3000) is exposed externally; it routes `/api/auth/**` and
 | Service | Type | Purpose |
 |---|---|---|
 | **Auth.Api** | REST `/api/auth` | Registration, login, logout, token refresh |
-| **Catalog.Api** | REST `/api/catalog` | Personal book catalog, tags, reading progress and reading plans |
+| **Catalog.Api** | REST `/api/catalog` | Personal book catalog, tags, reading progress, reading plans and reviews |
 | **manifold-frontend** | React SPA | Library, upload/edit screens and online reader |
 | **BookMetadata.Grpc** | gRPC | Metadata and cover extraction (EPUB, FB2, PDF) |
 | **Storage.Grpc** | gRPC | Streaming upload of books (`books` bucket) and covers (`covers` bucket) to SeaweedFS, file metadata in PostgreSQL |
@@ -114,6 +115,13 @@ All catalog endpoints require a `Bearer` access token.
 | POST | `/api/catalog/books/{id}/notes` | Create a note with a quote and/or comment (`201`) |
 | PUT | `/api/catalog/books/{id}/notes/{noteId}` | Update only `quote`/`comment` and `updatedAt` (`200`; location is immutable) |
 | DELETE | `/api/catalog/books/{id}/notes/{noteId}` | Delete a note (`204`; `404` when missing or foreign) |
+| GET | `/api/catalog/reviews` | Public feed of all users' reviews ordered by `CreatedAt DESC, Id DESC`; paged with `page`, `pageSize` |
+| GET | `/api/catalog/books/{id}/review` | Own review for a book (`200`) or `204` when none; `404` for missing/foreign book |
+| POST | `/api/catalog/books/{id}/review` | Create a review (`201`); `400` (`errors` or `Review.InvalidQuotes`), `404`, `409` (`Review.AlreadyExists`) |
+| PUT | `/api/catalog/reviews/{reviewId}` | Update own review (`200`); `400`, `404` (`Review.NotFound`) |
+| DELETE | `/api/catalog/reviews/{reviewId}` | Delete own review (`204`); `404` |
+| PUT | `/api/catalog/reviews/{reviewId}/like` | Idempotent like (`200` with `likesCount`, `isLikedByMe`); `404` |
+| DELETE | `/api/catalog/reviews/{reviewId}/like` | Idempotent unlike (`200` with `likesCount`, `isLikedByMe`); `404` |
 | GET | `/api/catalog/books/continue-reading?limit=6` | Books with status `reading` ordered by `UpdatedAt DESC, Id ASC` (limit clamped 1…20) |
 | GET | `/api/catalog/books/plans/today` | Combined today goal across all active reading plans (per-plan time zones) with per-book items; `200` with empty items when none |
 | GET | `/api/catalog/books/{id}/reading-volume` | Word volume state (`pending`/`running`/`failed`/`ready`); starts background analysis for old books |
@@ -133,6 +141,8 @@ All catalog endpoints require a `Bearer` access token.
 Reader progress `location` is an opaque client JSON string (≤2048 chars); the backend validates `locationType` (`epub`/`pdf`/`fb2`), `locationVersion == 1`, `percent` `0…100`, and `status` (`reading`/`finished`). `percent: null` updates the location while keeping the stored percentage.
 
 Bookmarks and notes use the same opaque `location` contract (`locationType` `epub`/`pdf`/`fb2`, `locationVersion: 1`, non-blank JSON string ≤2048 chars, stored unchanged). Each note has nullable `quote` and `comment` (≤4000 chars each, checked before trimming); at least one must be non-blank after trimming, and stored values are trimmed with blank values saved as `null`. Creating a bookmark for an existing `(userId, bookId, locationType, location)` returns that record with `200`; a new bookmark returns `201`. Foreign or missing books, and a bookmark/note whose `bookId` does not match its route or belongs to another user, return `404`. Deleting a book cascades to its bookmarks and notes. Client-side note locations extend the base location with anchor offsets (`pdf` `page` + `start`/`end` in the `.textLayer` text concatenation; `fb2` `sectionIndex`/`scrollRatio` + `start`/`end` from the section text start; EPUB range CFI), while bookmarks store the base location.
+
+Reviews: one review per user per own book (`UserId, BookId` unique, race returns `409 Review.AlreadyExists`); `content` ≤4000 chars checked before trim, non-blank after trim and stored trimmed; `rating` `0.5–5` in `0.5` steps; `quoteNoteIds` accepts only the author's notes of the same book with a non-empty `Quote` (`400 Review.InvalidQuotes`, duplicates deduplicated; `null`/`[]` on `PUT` clears quotes). The `ReviewQuotes` link stores only `(ReviewId, BookNoteId)` and public quote text is read live from `BookNote.Quote`, so editing a note quote updates the review and deleting a note (or clearing its quote) removes it; deleting a book cascades reviews, likes and quote links. `Reviews.AuthorName` is a 64-char snapshot of the JWT claim `ClaimTypes.Name`/`unique_name` taken on create (never from the request body; unchanged on `PUT`). The public response contains only `id`, `bookTitle`, `coverUrl` (batch presign for `CoverFileId` only, graceful `null` on storage failure), `authorName`, `content`, `rating`, `quotes`, `likesCount`, `isLikedByMe`, `isMine`, timestamps; `bookId` and `quoteNoteIds` are returned only for own reviews (`null`/`[]` for foreign ones); `email`, `userId`, book file fields and note `comment`/`location` are never returned. The feed is public to all signed-in users (still Bearer-protected): all catalog endpoints require an access token, including `/api/catalog/reviews`.
 
 ## gRPC contracts (`Shared.Protos`)
 

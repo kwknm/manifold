@@ -15,6 +15,7 @@ Manifold is an e-book library with a .NET microservice backend and a browser fro
 - **Online reader** for EPUB, PDF, FB2 and FB2.ZIP: client-side rendering (`epubjs`, `pdfjs-dist`, DOMPurify for FB2), table of contents, display settings, keyboard/mobile navigation
 - **Reading progress**: position, percentage and `reading`/`finished` status saved in `catalog-db`; "Continue reading" section in the library
 - **Reading plans**: day-by-day schedule from available minutes, date exceptions, reading speed and optional deadline; preview with deficit and extra-minutes suggestion, active plan card, recalc of today/future days from current progress, automatic closing when the book is finished; volume in words is computed on upload or in background for old books (EPUB/FB2 exact, PDF estimated at 250 words per page); a **Today** widget on the library home screen aggregates today's goal and remaining words across all active plans with a per-book breakdown
+- **Bookmarks and notes**: one-click bookmarks of the current position; text selections become quotes with inline highlights in EPUB, FB2 and PDF (PDF renders a pdf.js `TextLayer` over the canvas) plus optional comments; right-side `Bookmarks & notes` panel with jump/edit/delete; stored per user in `Catalog.Api` and removed with the book
 - **Media security**: book scripts are disabled (sandbox + CSP), external resources/links are stripped, production build ships a strict CSP
 - **JWT authentication** with refresh tokens and PBKDF2 password hashing
 
@@ -106,6 +107,13 @@ All catalog endpoints require a `Bearer` access token.
 | GET | `/api/catalog/books/{id}/progress` | Reading progress (`200`) or `204` when unread; `404` for missing/foreign book |
 | PUT | `/api/catalog/books/{id}/progress` | Idempotent upsert of `locationType`, `locationVersion: 1`, `location`, `percent`, `status` |
 | DELETE | `/api/catalog/books/{id}/progress` | Reset progress to `unread` (idempotent `204`) |
+| GET | `/api/catalog/books/{id}/bookmarks` | List this user's bookmarks for a book (`CreatedAt ASC, Id ASC`) |
+| POST | `/api/catalog/books/{id}/bookmarks` | Save a bookmark at the current position; `201` for a new one, `200` with the existing record for the same location |
+| DELETE | `/api/catalog/books/{id}/bookmarks/{bookmarkId}` | Delete a bookmark (`204`; `404` when missing or foreign) |
+| GET | `/api/catalog/books/{id}/notes` | List this user's notes for a book (`CreatedAt ASC, Id ASC`) |
+| POST | `/api/catalog/books/{id}/notes` | Create a note with a quote and/or comment (`201`) |
+| PUT | `/api/catalog/books/{id}/notes/{noteId}` | Update only `quote`/`comment` and `updatedAt` (`200`; location is immutable) |
+| DELETE | `/api/catalog/books/{id}/notes/{noteId}` | Delete a note (`204`; `404` when missing or foreign) |
 | GET | `/api/catalog/books/continue-reading?limit=6` | Books with status `reading` ordered by `UpdatedAt DESC, Id ASC` (limit clamped 1…20) |
 | GET | `/api/catalog/books/plans/today` | Combined today goal across all active reading plans (per-plan time zones) with per-book items; `200` with empty items when none |
 | GET | `/api/catalog/books/{id}/reading-volume` | Word volume state (`pending`/`running`/`failed`/`ready`); starts background analysis for old books |
@@ -123,6 +131,8 @@ All catalog endpoints require a `Bearer` access token.
 `PATCH` uses partial semantics: a missing field is left unchanged, an empty `authors`/`tagIds` array clears it.
 `GET /file` returns a short-lived presigned URL; the browser downloads book bytes directly from SeaweedFS with `fetch(url, { mode: "cors", credentials: "omit" })` and never sends the `Authorization` header to S3. The `books` bucket gets a CORS rule for `Seaweed:CorsAllowedOrigins` at `Storage.Grpc` startup (`StorageBootstrap`); covers use `<img>` and do not need CORS.
 Reader progress `location` is an opaque client JSON string (≤2048 chars); the backend validates `locationType` (`epub`/`pdf`/`fb2`), `locationVersion == 1`, `percent` `0…100`, and `status` (`reading`/`finished`). `percent: null` updates the location while keeping the stored percentage.
+
+Bookmarks and notes use the same opaque `location` contract (`locationType` `epub`/`pdf`/`fb2`, `locationVersion: 1`, non-blank JSON string ≤2048 chars, stored unchanged). Each note has nullable `quote` and `comment` (≤4000 chars each, checked before trimming); at least one must be non-blank after trimming, and stored values are trimmed with blank values saved as `null`. Creating a bookmark for an existing `(userId, bookId, locationType, location)` returns that record with `200`; a new bookmark returns `201`. Foreign or missing books, and a bookmark/note whose `bookId` does not match its route or belongs to another user, return `404`. Deleting a book cascades to its bookmarks and notes. Client-side note locations extend the base location with anchor offsets (`pdf` `page` + `start`/`end` in the `.textLayer` text concatenation; `fb2` `sectionIndex`/`scrollRatio` + `start`/`end` from the section text start; EPUB range CFI), while bookmarks store the base location.
 
 ## gRPC contracts (`Shared.Protos`)
 

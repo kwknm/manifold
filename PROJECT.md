@@ -58,14 +58,15 @@ Manifold — бэкенд-решение, построенное по микро
 - Использует Carter-модули (`Modules/AuthModule.cs`)
 
 ### Catalog.Api (REST, `/api/catalog`)
-Личный каталог книг, тегов и прогресса чтения:
+Личный каталог книг, тегов, прогресса чтения, заметок и планов:
 - CRUD книг: заголовок, авторы, ISBN, файл, обложка; удаление книги с очисткой файлов в объектном хранилище
 - Пагинация (`page`, `pageSize`), поиск по названию/автору, фильтр по тегам
 - CRUD тегов (с цветом `ColorHex`), привязка тегов к книге (`TagIds`)
 - Прогресс чтения: `GET/PUT/DELETE /books/{id}/progress` и `GET /books/continue-reading`
+- Закладки и заметки: `GET/POST/DELETE /books/{id}/bookmarks`, `GET/POST/PUT/DELETE /books/{id}/notes`; позиции, цитаты и комментарии с фильтрацией по пользователю и каскадным удалением вместе с книгой
 - Планы чтения: `GET /books/plans/today` — сводка «Сегодня» по всем активным планам (виджет `Today` на главной библиотеки)
 - Книги и теги привязаны к `UserId` — изоляция данных пользователей
-- `manifold-frontend` — React-приложение: библиотека, загрузка и онлайн-читалка EPUB/PDF/FB2
+- `manifold-frontend` — React-приложение: библиотека, загрузка и онлайн-читалка EPUB/PDF/FB2 с выделением цитат, подсветкой и панелью закладок и заметок
 
 ### BookMetadata.Grpc (gRPC)
 Извлечение метаданных из загруженных книг:
@@ -88,7 +89,7 @@ Aspire-оркестратор: PostgreSQL (3 базы), MinIO, gateway, все �
 ## Данные
 
 - `users-db` — пользователи и refresh-токены
-- `catalog-db` — книги (включая объём `WordCount` и статус фонового добора), теги, прогресс чтения (`ReadingProgress`), планы чтения (`ReadingPlans`, `ReadingPlanDays`)
+- `catalog-db` — книги (включая объём `WordCount` и статус фонового добора), теги, прогресс чтения (`ReadingProgress`), планы чтения (`ReadingPlans`, `ReadingPlanDays`), закладки (`Bookmarks`) и заметки (`BookNotes`)
 - `storage-db` — метаданные файлов в SeaweedFS
 
 ## Как запустить

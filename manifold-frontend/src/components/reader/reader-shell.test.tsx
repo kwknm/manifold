@@ -45,6 +45,9 @@ const fakeEngine = (): ReaderEngine => ({
   getSnapshot: () => snapshot(),
   subscribe: () => () => undefined,
   applySettings: vi.fn(async () => undefined),
+  setHighlights: vi.fn(),
+  reveal: vi.fn(async () => undefined),
+  clearSelection: vi.fn(),
   destroy: vi.fn(async () => undefined),
 })
 
@@ -68,6 +71,10 @@ function renderShell(overrides: Partial<React.ComponentProps<typeof ReaderShell>
     onMarkReading: vi.fn(),
     onResetProgress: vi.fn(),
     onSettingsChange: vi.fn(),
+    isCurrentPositionBookmarked: false,
+    isBookmarkPending: false,
+    onToggleBookmark: vi.fn(),
+    onOpenAnnotations: vi.fn(),
     ...overrides,
   }
   return { props, ...render(<ReaderShell {...props} />) }
@@ -133,6 +140,63 @@ describe("ReaderShell", () => {
 
     fireEvent.click(screen.getByRole("button", { name: READER_MESSAGES.confirm }))
     expect(onResetProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it("renders bookmark and annotations buttons and handles callbacks", () => {
+    const onToggleBookmark = vi.fn()
+    const onOpenAnnotations = vi.fn()
+    renderShell({ onToggleBookmark, onOpenAnnotations })
+
+    const bookmarkButton = screen.getByRole("button", {
+      name: READER_MESSAGES.addBookmark,
+    })
+    expect(bookmarkButton).toHaveAttribute("aria-pressed", "false")
+    fireEvent.click(bookmarkButton)
+    expect(onToggleBookmark).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(
+      screen.getByRole("button", { name: READER_MESSAGES.annotations })
+    )
+    expect(onOpenAnnotations).toHaveBeenCalledTimes(1)
+  })
+
+  it("shows an active bookmark and disables it while pending or unready", () => {
+    const { unmount } = renderShell({
+      isCurrentPositionBookmarked: true,
+      isBookmarkPending: false,
+    })
+    const active = screen.getByRole("button", {
+      name: READER_MESSAGES.removeBookmark,
+    })
+    expect(active).toHaveAttribute("aria-pressed", "true")
+    expect(active).not.toBeDisabled()
+    unmount()
+
+    renderShell({
+      isCurrentPositionBookmarked: false,
+      isBookmarkPending: true,
+    })
+    expect(
+      screen.getByRole("button", { name: READER_MESSAGES.addBookmark })
+    ).toBeDisabled()
+  })
+
+  it("disables the bookmark button when the reader is not ready", () => {
+    renderShell({
+      snapshot: snapshot({ phase: "restoring" }),
+    })
+    expect(
+      screen.getByRole("button", { name: READER_MESSAGES.addBookmark })
+    ).toBeDisabled()
+  })
+
+  it("disables the bookmark button when there is no location", () => {
+    renderShell({
+      snapshot: snapshot({ location: null }),
+    })
+    expect(
+      screen.getByRole("button", { name: READER_MESSAGES.addBookmark })
+    ).toBeDisabled()
   })
 
   it("renders error, unsupported and large-file screens", () => {

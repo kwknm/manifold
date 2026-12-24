@@ -1,12 +1,34 @@
 import { READER_MESSAGES } from "@/lib/reader/messages"
 import { readerCssVariables } from "@/lib/reader/reader-theme"
+import {
+  ANNOTATION_TEXT_MAX_LENGTH,
+  decodeNoteLocation,
+} from "@/lib/reader/annotation-location"
+import {
+  FLASH_HIGHLIGHT_NAME,
+  HIGHLIGHT_DURATION_MS,
+  NOTES_HIGHLIGHT_NAME,
+  deleteCssHighlights,
+  ensureHighlightStyleElement,
+  getRangeBoundingRectInMainWindow,
+  hitTestHighlightRanges,
+  setCssHighlights,
+} from "@/lib/reader/css-highlights"
+import { PROGRESS_MAX_LOCATION_LENGTH } from "@/lib/reader/config"
+import { decodeLocation } from "@/lib/reader/location-codec"
+import {
+  computeRangeCharOffsets,
+  resolveCharRange,
+} from "@/lib/reader/text-anchor"
 import type {
+  EngineHighlightItem,
   NavigationOrigin,
   ReaderEngine,
   ReaderLocation,
   ReaderSettings,
   ReaderSnapshot,
   ReaderTarget,
+  ReaderTextSelection,
   TocItem,
 } from "@/lib/reader/types"
 import { decodeFb2Bytes } from "@/lib/reader/fb2/fb2-decode"
@@ -24,6 +46,11 @@ export type Fb2EngineOptions = {
   fallbackTitle?: string
   onEscape?: () => void
   onOpenNote?: (text: string) => void
+  onContentPointerDown?: () => void
+  onTextSelected?: (selection: ReaderTextSelection) => void
+  onHighlightClick?: (noteId: string) => void
+  onSelectionError?: (message: string) => void
+  isNavigationBlocked?: () => boolean
 }
 
 const IFRAME_LOAD_TIMEOUT_MS = 15_000
@@ -78,6 +105,11 @@ export class Fb2Engine implements ReaderEngine {
   private readonly fallbackTitle?: string
   private readonly onEscape?: () => void
   private readonly onOpenNote?: (text: string) => void
+  private readonly onContentPointerDown?: () => void
+  private readonly onTextSelected?: (selection: ReaderTextSelection) => void
+  private readonly onHighlightClick?: (noteId: string) => void
+  private readonly onSelectionError?: (message: string) => void
+  private readonly isNavigationBlocked?: () => boolean
   private container: HTMLElement | null = null
   private iframe: HTMLIFrameElement | null = null
   private disposed = false
@@ -85,6 +117,10 @@ export class Fb2Engine implements ReaderEngine {
   private chapterLengths: number[] = []
   private blobUrls: string[] = []
   private noteTexts = new Map<string, string>()
+  private highlights: readonly EngineHighlightItem[] = []
+  private fb2Ranges = new Map<string, Range>()
+  private selectionTimer: ReturnType<typeof setTimeout> | null = null
+  private flashTimer: ReturnType<typeof setTimeout> | null = null
   private currentSectionIndex = 0
   private currentRatio = 0
   private currentPercent = 0
@@ -111,6 +147,11 @@ export class Fb2Engine implements ReaderEngine {
     this.fallbackTitle = options.fallbackTitle
     this.onEscape = options.onEscape
     this.onOpenNote = options.onOpenNote
+    this.onContentPointerDown = options.onContentPointerDown
+    this.onTextSelected = options.onTextSelected
+    this.onHighlightClick = options.onHighlightClick
+    this.onSelectionError = options.onSelectionError
+    this.isNavigationBlocked = options.isNavigationBlocked
   }
 
   getSnapshot = (): ReaderSnapshot => this.snapshot
@@ -355,6 +396,16 @@ export class Fb2Engine implements ReaderEngine {
         return
       }
 
+      if (
+        this.isNavigationBlocked?.() &&
+        (event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "PageUp" ||
+          event.key === "PageDown")
+      ) {
+        return
+      }
+
       if (event.key === "ArrowLeft") {
         event.preventDefault()
         void this.prev()
@@ -385,7 +436,42 @@ export class Fb2Engine implements ReaderEngine {
       if (interactive) {
         event.preventDefault()
         this.activateInteractive(interactive)
+        return
       }
+
+      const selection = win.getSelection()
+      if (selection && !selection.isCollapsed) {
+        return
+      }
+
+      if (this.fb2Ranges.size === 0) {
+        return
+      }
+
+      const noteId = hitTestHighlightRanges(
+        doc,
+        this.fb2Ranges,
+        event.clientX,
+        event.clientY
+      )
+      if (noteId) {
+        event.preventDefault()
+        this.onHighlightClick?.(noteId)
+      }
+    }
+
+    const onSelectionChange = () => {
+      if (this.selectionTimer !== null) {
+        clearTimeout(this.selectionTimer)
+      }
+      this.selectionTimer = setTimeout(() => {
+        this.selectionTimer = null
+        this.captureSelection()
+      }, 80)
+    }
+
+    const onPointerDown = () => {
+      this.onContentPointerDown?.()
     }
 
     doc.addEventListener("scroll", onScroll, { passive: true })
@@ -394,6 +480,8 @@ export class Fb2Engine implements ReaderEngine {
     doc.addEventListener("touchmove", markIntent, { passive: true })
     doc.addEventListener("keydown", onKeyDown)
     doc.addEventListener("click", onClick)
+    doc.addEventListener("pointerdown", onPointerDown)
+    doc.addEventListener("selectionchange", onSelectionChange)
 
     this.cleanups.push(() => {
       doc.removeEventListener("scroll", onScroll)
@@ -402,7 +490,263 @@ export class Fb2Engine implements ReaderEngine {
       doc.removeEventListener("touchmove", markIntent)
       doc.removeEventListener("keydown", onKeyDown)
       doc.removeEventListener("click", onClick)
+      doc.removeEventListener("pointerdown", onPointerDown)
+      doc.removeEventListener("selectionchange", onSelectionChange)
+      if (this.selectionTimer !== null) {
+        clearTimeout(this.selectionTimer)
+        this.selectionTimer = null
+      }
     })
+  }
+
+  private captureSelection(): void {
+    if (this.disposed) {
+      return
+    }
+
+    const win = this.getWindow()
+    const doc = this.getDocument()
+    if (!win || !doc) {
+      return
+    }
+
+    const selection = win.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      return
+    }
+
+    const range = selection.getRangeAt(0)
+    if (range.collapsed) {
+      return
+    }
+
+    const startNode =
+      range.startContainer.nodeType === 1
+        ? range.startContainer
+        : range.startContainer.parentNode
+    const endNode =
+      range.endContainer.nodeType === 1
+        ? range.endContainer
+        : range.endContainer.parentNode
+    const startSection = (startNode as Element | null)?.closest?.(
+      "section[data-section-index]"
+    )
+    const endSection = (endNode as Element | null)?.closest?.(
+      "section[data-section-index]"
+    )
+
+    if (!startSection || startSection !== endSection) {
+      return
+    }
+
+    const sectionIndex = Number(
+      startSection.getAttribute("data-section-index")
+    )
+    if (!Number.isInteger(sectionIndex) || sectionIndex < 0) {
+      return
+    }
+
+    const indexInChapters = this.chapterElements.indexOf(
+      startSection as HTMLElement
+    )
+    const resolvedSectionIndex =
+      indexInChapters >= 0 ? indexInChapters : sectionIndex
+
+    let start: number
+    let end: number
+    try {
+      ;({ start, end } = computeRangeCharOffsets(
+        startSection as HTMLElement,
+        range,
+        doc
+      ))
+    } catch {
+      return
+    }
+    if (end <= start) {
+      return
+    }
+
+    const quote = range.toString()
+    if (!quote.trim()) {
+      selection.removeAllRanges()
+      return
+    }
+    if (quote.length > ANNOTATION_TEXT_MAX_LENGTH) {
+      selection.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.selectionTooLong)
+      return
+    }
+
+    const scrollRatio = Math.min(1, Math.max(0, this.currentRatio))
+    const locationJson = JSON.stringify({
+      type: "fb2",
+      sectionIndex: resolvedSectionIndex,
+      scrollRatio,
+      start,
+      end,
+    })
+    if (locationJson.length > PROGRESS_MAX_LOCATION_LENGTH) {
+      selection.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.locationTooLong)
+      return
+    }
+
+    const rect = getRangeBoundingRectInMainWindow(range, this.iframe)
+    this.onTextSelected?.({
+      locationType: "fb2",
+      locationJson,
+      quote,
+      rect,
+    })
+  }
+
+  clearSelection(): void {
+    try {
+      this.getWindow()?.getSelection()?.removeAllRanges()
+    } catch {
+      // The iframe may already be detached during teardown.
+    }
+  }
+
+  setHighlights(items: readonly EngineHighlightItem[]): void {
+    this.highlights = [...items]
+    this.applyFb2Highlights()
+  }
+
+  private applyFb2Highlights(): void {
+    const doc = this.getDocument()
+    const win = this.getWindow()
+    if (!doc || !win) {
+      return
+    }
+
+    ensureHighlightStyleElement(doc)
+
+    const sectionMap = new Map<number, HTMLElement>()
+    for (const element of Array.from(
+      doc.querySelectorAll("section[data-section-index]")
+    )) {
+      const index = Number(element.getAttribute("data-section-index"))
+      if (Number.isInteger(index)) {
+        sectionMap.set(index, element as HTMLElement)
+      }
+    }
+
+    const rangesById = new Map<string, Range>()
+    for (const item of this.highlights) {
+      if (item.quote === null) {
+        continue
+      }
+      const location = decodeNoteLocation(item.locationJson, "fb2")
+      if (location?.type !== "fb2") {
+        continue
+      }
+      const section = sectionMap.get(location.sectionIndex)
+      if (!section) {
+        continue
+      }
+      const range = resolveCharRange(section, location.start, location.end, doc)
+      if (range) {
+        rangesById.set(item.id, range)
+      }
+    }
+
+    this.fb2Ranges = rangesById
+    setCssHighlights(win, NOTES_HIGHLIGHT_NAME, [...rangesById.values()])
+  }
+
+  async reveal(locationJson: string, flash: boolean): Promise<void> {
+    const base = decodeLocation(locationJson, "fb2")
+    if (
+      !base ||
+      base.type !== "fb2" ||
+      this.disposed ||
+      this.chapterElements.length === 0
+    ) {
+      return
+    }
+
+    const doc = this.getDocument()
+    const win = this.getWindow()
+    if (!doc || !win) {
+      return
+    }
+
+    const anchor = decodeNoteLocation(locationJson, "fb2")
+    const anchorFb2 = anchor?.type === "fb2" ? anchor : null
+    let targetSectionEl: HTMLElement | undefined
+    if (anchorFb2) {
+      targetSectionEl = this.chapterElements.find(
+        (element) =>
+          Number(element.getAttribute("data-section-index")) ===
+          anchorFb2.sectionIndex
+      )
+      if (!targetSectionEl) {
+        targetSectionEl =
+          this.chapterElements[
+            clamp(
+              base.sectionIndex,
+              0,
+              this.chapterElements.length - 1
+            )
+          ]
+      }
+    }
+
+    const range =
+      anchorFb2 && targetSectionEl
+        ? resolveCharRange(
+            targetSectionEl,
+            anchorFb2.start,
+            anchorFb2.end,
+            doc
+          )
+        : null
+
+    if (range) {
+      const rect = range.getBoundingClientRect()
+      const scrollY =
+        win.scrollY || win.pageYOffset || doc.documentElement.scrollTop || 0
+      const viewportHeight =
+        this.iframe?.clientHeight ||
+        win.innerHeight ||
+        doc.documentElement.clientHeight ||
+        600
+      const maxScrollY = Math.max(
+        0,
+        doc.documentElement.scrollHeight - viewportHeight
+      )
+      const top = Math.min(
+        maxScrollY,
+        Math.max(0, scrollY + rect.top - viewportHeight * 0.25)
+      )
+      this.programmaticUntil = Date.now() + 300
+      this.programmaticOrigin = "user"
+      this.userIntentUntil = Date.now() + 500
+      win.scrollTo({ top, behavior: "auto" })
+      this.applyScrollState("user", true)
+    } else {
+      this.userIntentUntil = Date.now() + 500
+      this.scrollToPosition(base.sectionIndex, base.scrollRatio, "user")
+      this.applyScrollState("user", true)
+    }
+
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+    deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+    if (flash && range) {
+      setCssHighlights(win, FLASH_HIGHLIGHT_NAME, [range])
+      const flashTimer = setTimeout(() => {
+        deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+        if (this.flashTimer === flashTimer) {
+          this.flashTimer = null
+        }
+      }, HIGHLIGHT_DURATION_MS)
+      this.flashTimer = flashTimer
+    }
   }
 
   private activateInteractive(element: Element) {
@@ -559,6 +903,7 @@ export class Fb2Engine implements ReaderEngine {
 
       this.attachDocumentListeners()
       this.observeResize()
+      this.applyFb2Highlights()
 
       this.updateSnapshot({
         phase: "ready",
@@ -687,6 +1032,7 @@ export class Fb2Engine implements ReaderEngine {
     this.currentSectionIndex = state.sectionIndex
     this.currentRatio = state.scrollRatio
     this.currentPercent = state.percent
+    this.applyFb2Highlights()
 
     this.updateSnapshot({
       phase: "ready",
@@ -706,6 +1052,21 @@ export class Fb2Engine implements ReaderEngine {
     }
 
     this.disposed = true
+
+    if (this.selectionTimer !== null) {
+      clearTimeout(this.selectionTimer)
+      this.selectionTimer = null
+    }
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+    const win = this.getWindow()
+    if (win) {
+      deleteCssHighlights(win, NOTES_HIGHLIGHT_NAME)
+      deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+    }
+    this.fb2Ranges.clear()
 
     for (const cleanup of this.cleanups.splice(0)) {
       cleanup()

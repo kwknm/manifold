@@ -44,4 +44,17 @@ export const READER_MESSAGES = {
   encodingUnsupported: "This book encoding is not supported by your browser.",
   noteNotFound: "Note text is unavailable.",
   conflictSynced: "Reading position updated from another device.",
+  addBookmark: "Add bookmark",
+  removeBookmark: "Remove bookmark",
+  annotations: "Bookmarks & notes",
+  bookmarkSaveError: "Could not save the bookmark.",
+  bookmarkRemoveError: "Could not remove the bookmark.",
+  noteSaveError: "Could not save the note.",
+  noteDeleteError: "Could not delete the note.",
+  jumpBookmarkError: "Could not jump to this bookmark.",
+  jumpNoteError: "Could not jump to this note.",
+  selectionTooLong:
+    "Selected text is too long for a quote (maximum 4000 characters).",
+  locationTooLong:
+    "This position cannot be saved as an annotation (position is too long).",
 } as const

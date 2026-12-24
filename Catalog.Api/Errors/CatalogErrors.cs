@@ -27,6 +27,32 @@ public static class CatalogErrors
             description: "One or more tags were not found.");
     }
 
+    public static class Bookmark
+    {
+        public static Error FailedToCreate => Error.Failure(
+            code: "Bookmark.FailedToCreate",
+            description: "Failed to save bookmark.");
+
+        public static Error NotFound => Error.NotFound(
+            code: "Bookmark.NotFound",
+            description: "Bookmark not found.");
+    }
+
+    public static class BookNote
+    {
+        public static Error FailedToCreate => Error.Failure(
+            code: "BookNote.FailedToCreate",
+            description: "Failed to save note.");
+
+        public static Error FailedToUpdate => Error.Failure(
+            code: "BookNote.FailedToUpdate",
+            description: "Failed to update note.");
+
+        public static Error NotFound => Error.NotFound(
+            code: "BookNote.NotFound",
+            description: "Note not found.");
+    }
+
     public static class Tag
     {
         public static Error FailedToCreate => Error.Failure(

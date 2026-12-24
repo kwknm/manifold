@@ -22,6 +22,7 @@
 | Refresh-токены с ротацией | Реализовано | Атомарная ротация; обнаружение повторного использования; отзыв family |
 | Персональный каталог книг | Реализовано | CRUD; стабильная пагинация; изоляция по пользователю |
 | Онлайн-читалка и прогресс чтения | Реализовано (расширение MVP по задаче владельца) | EPUB, PDF, FB2 в браузере по presigned URL; прогресс в `Catalog.Api` |
+| Закладки и заметки | Реализовано (расширение MVP по задаче владельца) | Позиции, цитаты с подсветкой, комментарии в `Catalog.Api`, CRUD с изоляцией по пользователю |
 | Теги (цветные) | Реализовано | CRUD; уникальность имени в рамках пользователя; привязка к книгам |
 | Загрузка EPUB, FB2, PDF | Реализовано | Один файл за запрос; проверка типа и размера; контролируемые ошибки |
 | Извлечение метаданных | Реализовано | Title, авторы, ISBN, обложка, количество страниц |
@@ -45,7 +46,7 @@
 | Роли, админ-панель, модерация | Нет требований |
 | Публичные библиотеки, sharing книг | Нет требований |
 | Полнотекстовый поиск, рекомендации | Достаточно подстрочного поиска по title/author |
-| Полки, коллекции, закладки, заметки, аннотации | Вне MVP; онлайн-читалка и прогресс чтения перенесены в объём задачи |
+| Полки, коллекции | Вне MVP; закладки, заметки и аннотации перенесены в объём задачи владельца |
 | Импорт из внешних каталогов, конвертация форматов | Нет требований |
 | Редактирование и загрузка пользовательских обложек | Нет требований |
 | Дополнительные форматы (MOBI, AZW, DOCX, RTF и т. п.) | Вне заявленных EPUB/FB2/PDF |
@@ -616,3 +617,28 @@ remainingWords = wordCount - readWords
 - `GET /books/plans/today` — сводка «Сегодня» по всем активным планам пользователя (виджет `Today` на главной библиотеки): авторизация обязательна, всегда `200`; при отсутствии активных планов `items: []` и нулевые суммы. Берутся все планы со `Status = 'active'` текущего пользователя, книга проверяется по `UserId`. Если книга завершена (`progress.status == 'finished'` или `readWords == wordCount`), план идемпотентно закрывается (`completed`, `CompletedAt = now`) и исключается из выдачи. `today`, `todayGoalWords`, `todayRemainingWords`, `todayGoalMinutes` считаются по тем же формулам, что `GET /plan`, в поясе `timeZone` каждого плана; планы без строки дня на `today` (выходной или будущий `startDate`) включаются с нулевыми целями. `todayRemainingMinutes = ceil(todayRemainingWords / wordsPerMinute)` на элемент; остаток зажимается `>= 0` внутри каждого плана, затем суммируется (без взаимозачёта между книгами), суммы верхнего уровня — суммы элементов. Порядок `items`: `finishDate` ASC, `title` (Ordinal) ASC, `bookId` ASC. `BookMetadata.Grpc` не вызывается (снимок `WordCount`); обложки — батч `GetPresignedUrlsAsync`, при сбое хранилища `coverUrl = null` без ошибки запроса.
 - `GET /plan` и мутации плана не обращаются к `BookMetadata.Grpc`: активный план хранит снимок `WordCount` и `WordCountIsEstimated`. `GET` возвращает `204`, если активного плана нет; после пересчёта/чтения статусы и цель на сегодня (`todayGoalWords`, `todayRemainingWords`) считаются по актуальному прогрессу.
 - Ошибки: `404` для чужой/несуществующей книги или плана; `409` с `code: PlanConflict | BookFinished | BookVolumePending | BookVolumeFailed` (`retryAfterSeconds` для объёмов); `422` для недостижимых/некорректных условий окна; `400` для ошибок валидации полей. Имя файла/тип контента клиент не передаёт в `GetReadingStats`.
+
+---
+
+## 17. Закладки и заметки
+
+Закладки и заметки живут в `Catalog.Api` и `catalog-db` (без нового сервиса, БД и proto). Две таблицы:
+
+- `Bookmarks`: `Id uuid PK`, `UserId uuid`, `BookId uuid FK → Books ON DELETE CASCADE`, `LocationType varchar(16)`, `LocationVersion int`, `Location varchar(2048)`, `CreatedAt timestamptz`; неуникальный индекс `IX_Bookmarks_UserId_BookId` (без индекса по `Location`).
+- `BookNotes`: `Id uuid PK`, `UserId uuid`, `BookId uuid FK → Books ON DELETE CASCADE`, `LocationType varchar(16)`, `LocationVersion int`, `Location varchar(2048)`, `Quote varchar(4000) NULL`, `Comment varchar(4000) NULL`, `CreatedAt timestamptz`, `UpdatedAt timestamptz`; неуникальный индекс `IX_BookNotes_UserId_BookId`.
+
+Инварианты и валидация:
+- `LocationType` — `epub | pdf | fb2`; `LocationVersion = 1`; `Location` — непустая не-пробельная непрозрачная JSON-строка ≤2048 символов. Бэкенд её не парсит и сохраняет как прислана.
+- `Quote` и `Comment` — nullable, длина проверяется до trim (≤4000 каждый); хотя бы одно поле должно быть непустым после trim. При сохранении значения тримятся, пустые/пробельные становятся `null`.
+- Заметка = позиция + необязательная цитата + необязательный комментарий; `PUT` меняет только `Quote`, `Comment`, `UpdatedAt`, позиция и `CreatedAt` неизменны.
+- Закладка = только позиция. Повторный `POST /books/{bookId}/bookmarks` для того же `(UserId, BookId, LocationType, Location)` возвращает существующую запись с `200`; новая — `201`. Уникальный индекс по `Location` не создаётся (длинные значения не помещаются в btree).
+- Все запросы фильтруют `BookId == bookId && UserId == userId`; существование и владение книгой проверяются до операции. Чужая/несуществующая книга или запись, либо запись с несовпадающим `bookId` в пути → `404` без раскрытия существования.
+- Ошибки сервиса возвращают ProblemDetails с `code` (`Bookmark.NotFound`, `Bookmark.FailedToCreate`, `BookNote.NotFound`, `BookNote.FailedToCreate`, `BookNote.FailedToUpdate`, `Book.NotFound`); ошибки валидации — `400` с `errors`. Без Bearer-токена — `401`.
+- Удаление книги каскадно удаляет её `Bookmarks` и `BookNotes` (`ON DELETE CASCADE`).
+
+Эндпоинты (через gateway `/api/catalog`, все `RequireAuthorization`): `GET/POST /books/{bookId}/bookmarks`, `DELETE /books/{bookId}/bookmarks/{bookmarkId}`, `GET/POST /books/{bookId}/notes`, `PUT/DELETE /books/{bookId}/notes/{noteId}`.
+
+Клиентские форматы `Location`:
+- Закладка — базовый `ReaderLocation`: `{ "type": "epub", "cfi": "..." }`, `{ "type": "pdf", "page": N }`, `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R }`.
+- Заметка добавляет якорь диапазона: EPUB — range CFI `{ "type": "epub", "cfi": "..." }`; PDF — `{ "type": "pdf", "page": N, "start": S, "end": E }` (символьные смещения в конкатенации `Text`-узлов `.textLayer`, `end > start`, не зависят от зума); FB2 — `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R, "start": S, "end": E }` (смещения от начала текста `section[data-section-index="I"]`, `end > start`).
+- При переходе к заметке сначала используется точный диапазон, при его недоступности — базовая позиция. Позиция в читалке сохраняется как пользовательская навигация.

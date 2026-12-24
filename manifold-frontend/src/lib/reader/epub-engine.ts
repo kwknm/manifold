@@ -1,5 +1,6 @@
 import { unzipSync } from "fflate"
 import ePub, {
+  EpubCFI,
   type Book,
   type Contents,
   type NavItem,
@@ -7,7 +8,23 @@ import ePub, {
 } from "epubjs"
 
 import { isEditableTarget } from "@/lib/keyboard"
+import {
+  ANNOTATION_TEXT_MAX_LENGTH,
+  decodeNoteLocation,
+  serializeNoteLocation,
+} from "@/lib/reader/annotation-location"
+import {
+  FLASH_HIGHLIGHT_NAME,
+  HIGHLIGHT_DURATION_MS,
+  NOTES_HIGHLIGHT_NAME,
+  deleteCssHighlights,
+  ensureHighlightStyleElement,
+  getRangeBoundingRectInMainWindow,
+  hitTestHighlightRanges,
+  setCssHighlights,
+} from "@/lib/reader/css-highlights"
 import { cleanSectionMarkup } from "@/lib/reader/epub-section-policy"
+import { decodeLocation } from "@/lib/reader/location-codec"
 import { READER_MESSAGES } from "@/lib/reader/messages"
 import { buildReaderBaseCss } from "@/lib/reader/reader-theme"
 import {
@@ -15,12 +32,14 @@ import {
   EPUB_OPEN_TIMEOUT_MS,
 } from "@/lib/reader/config"
 import type {
+  EngineHighlightItem,
   NavigationOrigin,
   ReaderEngine,
   ReaderLocation,
   ReaderSettings,
   ReaderSnapshot,
   ReaderTarget,
+  ReaderTextSelection,
   TocItem,
 } from "@/lib/reader/types"
 
@@ -51,6 +70,11 @@ type RelocatedWaiter = {
 export type EpubEngineOptions = {
   blob: Blob
   onEscape?: () => void
+  onContentPointerDown?: () => void
+  onTextSelected?: (selection: ReaderTextSelection) => void
+  onHighlightClick?: (noteId: string) => void
+  onSelectionError?: (message: string) => void
+  isNavigationBlocked?: () => boolean
 }
 
 function mapToc(items: NavItem[] | undefined): TocItem[] {
@@ -68,6 +92,11 @@ function mapToc(items: NavItem[] | undefined): TocItem[] {
 export class EpubEngine implements ReaderEngine {
   private readonly blob: Blob
   private readonly onEscape?: () => void
+  private readonly onContentPointerDown?: () => void
+  private readonly onTextSelected?: (selection: ReaderTextSelection) => void
+  private readonly onHighlightClick?: (noteId: string) => void
+  private readonly onSelectionError?: (message: string) => void
+  private readonly isNavigationBlocked?: () => boolean
   private container: HTMLElement | null = null
   private stage: HTMLDivElement | null = null
   private activeThemeName = "reader"
@@ -90,10 +119,19 @@ export class EpubEngine implements ReaderEngine {
   private listeners = new Set<() => void>()
   private contentCleanups = new Map<Document, () => void>()
   private relocatedWaiters: RelocatedWaiter[] = []
+  private parsedHighlights: Array<{ id: string; cfi: string; spinePos: number }> =
+    []
+  private rangesByDoc = new Map<Document, Map<string, Range>>()
+  private flashTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(options: EpubEngineOptions) {
     this.blob = options.blob
     this.onEscape = options.onEscape
+    this.onContentPointerDown = options.onContentPointerDown
+    this.onTextSelected = options.onTextSelected
+    this.onHighlightClick = options.onHighlightClick
+    this.onSelectionError = options.onSelectionError
+    this.isNavigationBlocked = options.isNavigationBlocked
   }
 
   getSnapshot = (): ReaderSnapshot => this.snapshot
@@ -273,6 +311,16 @@ export class EpubEngine implements ReaderEngine {
         return
       }
 
+      if (
+        this.isNavigationBlocked?.() &&
+        (event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "PageUp" ||
+          event.key === "PageDown")
+      ) {
+        return
+      }
+
       if (event.key === "ArrowLeft" || event.key === "PageUp") {
         event.preventDefault()
         void this.navigate("prev")
@@ -315,30 +363,58 @@ export class EpubEngine implements ReaderEngine {
       const target = event.target as Element | null
       const anchor = target?.closest?.("a")
 
-      if (!anchor) {
+      if (anchor) {
+        const href = (anchor.getAttribute("href") ?? "").trim().toLowerCase()
+
+        if (
+          href.startsWith("http:") ||
+          href.startsWith("https:") ||
+          href.startsWith("//") ||
+          href.startsWith("javascript:")
+        ) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+
         return
       }
 
-      const href = (anchor.getAttribute("href") ?? "").trim().toLowerCase()
+      const selection = doc.getSelection()
+      if (selection && !selection.isCollapsed) {
+        return
+      }
 
-      if (
-        href.startsWith("http:") ||
-        href.startsWith("https:") ||
-        href.startsWith("//") ||
-        href.startsWith("javascript:")
-      ) {
+      const ranges = this.rangesByDoc.get(doc)
+      if (!ranges || ranges.size === 0) {
+        return
+      }
+
+      const noteId = hitTestHighlightRanges(
+        doc,
+        ranges,
+        event.clientX,
+        event.clientY
+      )
+      if (noteId) {
         event.preventDefault()
         event.stopPropagation()
+        this.onHighlightClick?.(noteId)
       }
     }
 
+    const onPointerDown = () => {
+      this.onContentPointerDown?.()
+    }
+
     doc.addEventListener("keydown", onKeyDown)
+    doc.addEventListener("pointerdown", onPointerDown)
     doc.addEventListener("touchstart", onTouchStart, { passive: true })
     doc.addEventListener("touchend", onTouchEnd, { passive: true })
     doc.addEventListener("click", onClick, true)
 
     this.contentCleanups.set(doc, () => {
       doc.removeEventListener("keydown", onKeyDown)
+      doc.removeEventListener("pointerdown", onPointerDown)
       doc.removeEventListener("touchstart", onTouchStart)
       doc.removeEventListener("touchend", onTouchEnd)
       doc.removeEventListener("click", onClick, true)
@@ -356,6 +432,7 @@ export class EpubEngine implements ReaderEngine {
   private attachRenditionListeners(rendition: Rendition) {
     rendition.on("relocated", this.handleRelocated)
     rendition.on("displayError", this.handleDisplayError)
+    rendition.on("selected", this.handleSelected)
 
     const hooks = rendition.hooks as unknown as {
       content?: {
@@ -365,11 +442,163 @@ export class EpubEngine implements ReaderEngine {
 
     hooks.content?.register?.((contents) => {
       this.attachContentHandlers(contents)
+      this.setupHighlightsForContents(contents)
       // epubjs skips serialized (registerCss) themes during the first inject;
       // re-selecting after the content document exists applies the saved theme.
       const themes = rendition.themes as unknown as ThemeLike
       themes.select?.(this.activeThemeName)
     })
+  }
+
+  private getLoadedContents(): Contents[] {
+    return this.rendition
+      ? (this.rendition.getContents() as unknown as Contents[])
+      : []
+  }
+
+  private setupHighlightsForContents(contents: Contents) {
+    const doc = contents.document as Document | undefined
+    if (doc) {
+      ensureHighlightStyleElement(doc)
+    }
+    this.applyHighlightsForContents(contents)
+  }
+
+  private applyHighlightsForContents(contents: Contents) {
+    const win = contents.window
+    const doc = contents.document as Document | undefined
+    if (!win || !doc) {
+      return
+    }
+
+    const rangesById = new Map<string, Range>()
+    for (const parsed of this.parsedHighlights) {
+      if (parsed.spinePos !== contents.sectionIndex) {
+        continue
+      }
+      try {
+        const range = contents.range(parsed.cfi)
+        if (range && !range.collapsed) {
+          rangesById.set(parsed.id, range)
+        }
+      } catch {
+        // Ignore CFI ranges that cannot be resolved in this section.
+      }
+    }
+
+    this.rangesByDoc.set(doc, rangesById)
+    setCssHighlights(win, NOTES_HIGHLIGHT_NAME, [...rangesById.values()])
+  }
+
+  private applyAllLoadedHighlights() {
+    if (!this.rendition) {
+      return
+    }
+    for (const contents of this.getLoadedContents()) {
+      this.applyHighlightsForContents(contents)
+    }
+  }
+
+  private clearAllEpubHighlights() {
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+    for (const doc of this.rangesByDoc.keys()) {
+      const win = doc.defaultView
+      if (win) {
+        deleteCssHighlights(win, NOTES_HIGHLIGHT_NAME)
+        deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+      }
+    }
+    this.rangesByDoc.clear()
+  }
+
+  private handleSelected = (cfiRange: string, contents: Contents) => {
+    if (
+      this.disposed ||
+      typeof cfiRange !== "string" ||
+      cfiRange.length === 0 ||
+      !contents
+    ) {
+      return
+    }
+
+    const win = contents.window
+    let range: Range
+    try {
+      range = contents.range(cfiRange)
+    } catch {
+      return
+    }
+    if (!range || range.collapsed) {
+      return
+    }
+
+    const quote = range.toString()
+    if (!quote.trim()) {
+      win?.getSelection()?.removeAllRanges()
+      return
+    }
+
+    if (quote.length > ANNOTATION_TEXT_MAX_LENGTH) {
+      win?.getSelection()?.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.selectionTooLong)
+      return
+    }
+
+    let locationJson: string
+    try {
+      locationJson = serializeNoteLocation({ type: "epub", cfi: cfiRange })
+    } catch {
+      win?.getSelection()?.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.locationTooLong)
+      return
+    }
+
+    const frameEl = (win?.frameElement ?? null) as Element | null
+    const rect = getRangeBoundingRectInMainWindow(range, frameEl)
+    this.onTextSelected?.({
+      locationType: "epub",
+      locationJson,
+      quote,
+      rect,
+    })
+  }
+
+  clearSelection(): void {
+    try {
+      for (const contents of this.getLoadedContents()) {
+        try {
+          contents.window?.getSelection()?.removeAllRanges()
+        } catch {
+          // Some frames may already be detached during teardown.
+        }
+      }
+    } catch {
+      // Rendition may be gone during teardown.
+    }
+  }
+
+  setHighlights(items: readonly EngineHighlightItem[]): void {
+    const next: Array<{ id: string; cfi: string; spinePos: number }> = []
+    for (const item of items) {
+      if (item.quote === null) {
+        continue
+      }
+      const location = decodeNoteLocation(item.locationJson, "epub")
+      if (location?.type !== "epub") {
+        continue
+      }
+      try {
+        const parsed = new EpubCFI(location.cfi)
+        next.push({ id: item.id, cfi: location.cfi, spinePos: parsed.spinePos })
+      } catch {
+        // Ignore invalid CFI values from stored notes.
+      }
+    }
+    this.parsedHighlights = next
+    this.applyAllLoadedHighlights()
   }
 
   private createRendition(
@@ -429,6 +658,8 @@ export class EpubEngine implements ReaderEngine {
       lastNavigation: origin,
       error: null,
     })
+
+    this.applyAllLoadedHighlights()
   }
 
   private computePercent(): number | null {
@@ -694,6 +925,108 @@ export class EpubEngine implements ReaderEngine {
     this.expectedOrigin = "layout"
   }
 
+  async reveal(locationJson: string, flash: boolean): Promise<void> {
+    if (
+      this.disposed ||
+      !this.rendition ||
+      !this.book ||
+      this.snapshot.phase !== "ready"
+    ) {
+      return
+    }
+
+    const base = decodeLocation(locationJson, "epub")
+    if (!base || base.type !== "epub") {
+      return
+    }
+
+    const cfi = base.cfi
+    const rendition = this.rendition
+    this.expectedOrigin = "user"
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      rendition.display(cfi).then(
+        () => true,
+        () => false
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 8000)
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+    })
+
+    if (this.disposed) {
+      return
+    }
+
+    if (outcome === false) {
+      const sectionHref = (
+        this.book.spine as unknown as {
+          get?: (target: string) => { href?: string } | undefined
+        }
+      ).get?.(cfi)?.href
+
+      if (typeof sectionHref === "string" && sectionHref.length > 0) {
+        this.expectedOrigin = "user"
+        await rendition.display(sectionHref).catch(() => undefined)
+      }
+    }
+
+    if (this.disposed) {
+      return
+    }
+
+    this.applyAllLoadedHighlights()
+
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+    for (const doc of this.rangesByDoc.keys()) {
+      const win = doc.defaultView
+      if (win) {
+        deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+      }
+    }
+
+    if (flash) {
+      let cfiObj: EpubCFI | null = null
+      try {
+        cfiObj = new EpubCFI(cfi)
+      } catch {
+        cfiObj = null
+      }
+
+      if (cfiObj) {
+        const contents = this.getLoadedContents().find(
+          (candidate) => candidate.sectionIndex === cfiObj.spinePos
+        )
+        if (contents) {
+          try {
+            const range = contents.range(cfi)
+            const win = contents.window
+            if (range && !range.collapsed && win) {
+              setCssHighlights(win, FLASH_HIGHLIGHT_NAME, [range])
+              const flashTimer = setTimeout(() => {
+                deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+                if (this.flashTimer === flashTimer) {
+                  this.flashTimer = null
+                }
+              }, HIGHLIGHT_DURATION_MS)
+              this.flashTimer = flashTimer
+            }
+          } catch {
+            // Flash is best-effort; the location was still displayed.
+          }
+        }
+      }
+    }
+  }
+
   async applySettings(nextSettings: ReaderSettings): Promise<void> {
     if (this.disposed || !this.book || !this.container) {
       return
@@ -736,6 +1069,8 @@ export class EpubEngine implements ReaderEngine {
     if (this.rendition) {
       this.rendition.off("relocated", this.handleRelocated)
       this.rendition.off("displayError", this.handleDisplayError)
+      this.rendition.off("selected", this.handleSelected)
+      this.clearAllEpubHighlights()
       try {
         this.rendition.destroy()
       } catch {
@@ -783,6 +1118,7 @@ export class EpubEngine implements ReaderEngine {
 
     this.disposed = true
     this.resolveRelocatedWaiters(false)
+    this.clearAllEpubHighlights()
 
     for (const doc of [...this.contentCleanups.keys()]) {
       this.detachContentHandlers(doc)
@@ -791,6 +1127,7 @@ export class EpubEngine implements ReaderEngine {
     if (this.rendition) {
       this.rendition.off("relocated", this.handleRelocated)
       this.rendition.off("displayError", this.handleDisplayError)
+      this.rendition.off("selected", this.handleSelected)
       try {
         this.rendition.destroy()
       } catch {

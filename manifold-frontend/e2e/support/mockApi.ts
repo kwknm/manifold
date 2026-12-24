@@ -9,6 +9,27 @@ export type MockBook = BookFixture & {
   authors: string[]
 }
 
+export type MockBookmark = {
+  id: string
+  bookId: string
+  locationType: "epub" | "pdf" | "fb2"
+  locationVersion: number
+  location: string
+  createdAt: string
+}
+
+export type MockBookNote = {
+  id: string
+  bookId: string
+  locationType: "epub" | "pdf" | "fb2"
+  locationVersion: number
+  location: string
+  quote: string | null
+  comment: string | null
+  createdAt: string
+  updatedAt: string
+}
+
 export type StoredServerProgress = {
   locationType: "epub" | "pdf" | "fb2"
   locationVersion: number
@@ -180,6 +201,8 @@ export type MockApiState = {
       status: string
     }
   }>
+  bookmarks: Map<string, MockBookmark[]>
+  bookNotes: Map<string, MockBookNote[]>
   refreshCount: number
   storageRequests: string[]
 }
@@ -210,11 +233,14 @@ export async function installMockApi(
     progress: new Map(),
     readingPlans: new Map(),
     putBodies: [],
+    bookmarks: new Map(),
+    bookNotes: new Map(),
     refreshCount: 0,
     storageRequests: [],
   }
 
   let timestampCounter = 0
+  let entitySeq = 0
   const nextTimestamp = () =>
     new Date(Date.UTC(2026, 11, 23, 12, 0, timestampCounter++)).toISOString()
 
@@ -254,6 +280,218 @@ export async function installMockApi(
     if (!isAuthorized(route)) {
       await json(route, 401, { title: "expired" })
       return
+    }
+
+    const locationErrors = (body: Record<string, unknown>) => {
+      const errors: Record<string, string[]> = {}
+      if (
+        body.locationType !== "epub" &&
+        body.locationType !== "pdf" &&
+        body.locationType !== "fb2"
+      ) {
+        errors.LocationType = ["LocationType must be epub, pdf or fb2."]
+      }
+      if (body.locationVersion !== 1) {
+        errors.LocationVersion = ["LocationVersion must be 1."]
+      }
+      if (
+        typeof body.location !== "string" ||
+        body.location.trim().length === 0 ||
+        body.location.length > 2048
+      ) {
+        errors.Location = ["Location is invalid."]
+      }
+      return errors
+    }
+
+    const noteTextErrors = (
+      body: Record<string, unknown>,
+      errors: Record<string, string[]>
+    ) => {
+      const quote = body.quote
+      const comment = body.comment
+      if (quote !== null && quote !== undefined) {
+        if (typeof quote !== "string" || quote.length > 4000) {
+          errors.Quote = ["Quote must be at most 4000 characters."]
+        }
+      }
+      if (comment !== null && comment !== undefined) {
+        if (typeof comment !== "string" || comment.length > 4000) {
+          errors.Comment = ["Comment must be at most 4000 characters."]
+        }
+      }
+      const q =
+        typeof quote === "string" && quote.trim().length > 0
+          ? quote.trim()
+          : null
+      const c =
+        typeof comment === "string" && comment.trim().length > 0
+          ? comment.trim()
+          : null
+      if (!q && !c && !errors.Comment) {
+        errors.Comment = ["Either quote or comment must be provided."]
+      }
+      return { quote: q, comment: c, errors }
+    }
+
+    const bookmarkListMatch = /\/books\/([^/]+)\/bookmarks$/.exec(path)
+    if (bookmarkListMatch) {
+      const bookId = bookmarkListMatch[1]
+      if (!state.books.has(bookId)) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      const method = request.method()
+      if (method === "GET") {
+        await json(route, 200, [...(state.bookmarks.get(bookId) ?? [])])
+        return
+      }
+      if (method === "POST") {
+        const body = request.postDataJSON() as Record<string, unknown>
+        const errors = locationErrors(body)
+        if (Object.keys(errors).length > 0) {
+          await json(route, 400, {
+            title: "One or more validation errors occurred.",
+            status: 400,
+            errors,
+          })
+          return
+        }
+        const existing = (state.bookmarks.get(bookId) ?? []).find(
+          (bookmark) =>
+            bookmark.location === body.location &&
+            bookmark.locationType === body.locationType
+        )
+        if (existing) {
+          await json(route, 200, existing)
+          return
+        }
+        const created: MockBookmark = {
+          id: `bookmark-${++entitySeq}`,
+          bookId,
+          locationType: body.locationType as MockBookmark["locationType"],
+          locationVersion: body.locationVersion as number,
+          location: body.location as string,
+          createdAt: nextTimestamp(),
+        }
+        state.bookmarks.set(bookId, [
+          ...(state.bookmarks.get(bookId) ?? []),
+          created,
+        ])
+        await json(route, 201, created)
+        return
+      }
+    }
+
+    const bookmarkItemMatch = /\/books\/([^/]+)\/bookmarks\/([^/]+)$/.exec(
+      path
+    )
+    if (bookmarkItemMatch && request.method() === "DELETE") {
+      const bookId = bookmarkItemMatch[1]
+      const bookmarkId = bookmarkItemMatch[2]
+      if (!state.books.has(bookId)) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      const list = state.bookmarks.get(bookId) ?? []
+      const index = list.findIndex((bookmark) => bookmark.id === bookmarkId)
+      if (index < 0) {
+        await json(route, 404, { title: "Bookmark not found" })
+        return
+      }
+      list.splice(index, 1)
+      state.bookmarks.set(bookId, list)
+      await route.fulfill({ status: 204, body: "" })
+      return
+    }
+
+    const noteListMatch = /\/books\/([^/]+)\/notes$/.exec(path)
+    if (noteListMatch) {
+      const bookId = noteListMatch[1]
+      if (!state.books.has(bookId)) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      const method = request.method()
+      if (method === "GET") {
+        await json(route, 200, [...(state.bookNotes.get(bookId) ?? [])])
+        return
+      }
+      if (method === "POST") {
+        const body = request.postDataJSON() as Record<string, unknown>
+        const errors = locationErrors(body)
+        const text = noteTextErrors(body, errors)
+        if (Object.keys(text.errors).length > 0) {
+          await json(route, 400, {
+            title: "One or more validation errors occurred.",
+            status: 400,
+            errors: text.errors,
+          })
+          return
+        }
+        const timestamp = nextTimestamp()
+        const created: MockBookNote = {
+          id: `note-${++entitySeq}`,
+          bookId,
+          locationType: body.locationType as MockBookNote["locationType"],
+          locationVersion: body.locationVersion as number,
+          location: body.location as string,
+          quote: text.quote,
+          comment: text.comment,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }
+        state.bookNotes.set(bookId, [
+          ...(state.bookNotes.get(bookId) ?? []),
+          created,
+        ])
+        await json(route, 201, created)
+        return
+      }
+    }
+
+    const noteItemMatch = /\/books\/([^/]+)\/notes\/([^/]+)$/.exec(path)
+    if (noteItemMatch) {
+      const bookId = noteItemMatch[1]
+      const noteId = noteItemMatch[2]
+      if (!state.books.has(bookId)) {
+        await json(route, 404, { title: "Book not found" })
+        return
+      }
+      const list = state.bookNotes.get(bookId) ?? []
+      const index = list.findIndex((note) => note.id === noteId)
+      if (index < 0) {
+        await json(route, 404, { title: "Note not found" })
+        return
+      }
+      if (request.method() === "PUT") {
+        const body = request.postDataJSON() as Record<string, unknown>
+        const text = noteTextErrors(body, {})
+        if (Object.keys(text.errors).length > 0) {
+          await json(route, 400, {
+            title: "One or more validation errors occurred.",
+            status: 400,
+            errors: text.errors,
+          })
+          return
+        }
+        const updated: MockBookNote = {
+          ...list[index],
+          quote: text.quote,
+          comment: text.comment,
+          updatedAt: nextTimestamp(),
+        }
+        list[index] = updated
+        state.bookNotes.set(bookId, list)
+        await json(route, 200, updated)
+        return
+      }
+      if (request.method() === "DELETE") {
+        list.splice(index, 1)
+        state.bookNotes.set(bookId, list)
+        await route.fulfill({ status: 204, body: "" })
+        return
+      }
     }
 
     if (path.endsWith("/books/continue-reading")) {

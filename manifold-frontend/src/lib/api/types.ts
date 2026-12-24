@@ -79,6 +79,46 @@ export type PutReadingProgressPayload = {
   status: ReadingStatus
 }
 
+export type BookmarkDto = {
+  id: string
+  bookId: string
+  locationType: ReadingLocationType
+  locationVersion: number
+  location: string
+  createdAt: string
+}
+
+export type CreateBookmarkPayload = {
+  locationType: ReadingLocationType
+  locationVersion: 1
+  location: string
+}
+
+export type BookNoteDto = {
+  id: string
+  bookId: string
+  locationType: ReadingLocationType
+  locationVersion: number
+  location: string
+  quote: string | null
+  comment: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export type CreateBookNotePayload = {
+  locationType: ReadingLocationType
+  locationVersion: 1
+  location: string
+  quote: string | null
+  comment: string | null
+}
+
+export type UpdateBookNotePayload = {
+  quote: string | null
+  comment: string | null
+}
+
 export type ContinueReadingItem = {
   id: string
   title: string

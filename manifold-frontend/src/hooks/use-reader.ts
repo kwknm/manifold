@@ -29,6 +29,7 @@ import type {
   ReaderEngine,
   ReaderSettings,
   ReaderSnapshot,
+  ReaderTextSelection,
 } from "@/lib/reader/types"
 import { useIsMobile } from "@/hooks/use-mobile"
 
@@ -59,6 +60,11 @@ export type UseReaderOptions = {
   fallbackTitle?: string
   onEscape?: () => void
   onOpenNote?: (text: string) => void
+  onContentPointerDown?: () => void
+  onTextSelected?: (selection: ReaderTextSelection) => void
+  onHighlightClick?: (noteId: string) => void
+  onSelectionError?: (message: string) => void
+  navigationBlocked?: boolean
 }
 
 export type UseReaderResult = {
@@ -87,14 +93,34 @@ export function useReader(options: UseReaderOptions): UseReaderResult {
   const settingsRef = React.useRef(settings)
   const onEscapeRef = React.useRef(options.onEscape)
   const onOpenNoteRef = React.useRef(options.onOpenNote)
+  const onContentPointerDownRef = React.useRef(options.onContentPointerDown)
+  const onTextSelectedRef = React.useRef(options.onTextSelected)
+  const onHighlightClickRef = React.useRef(options.onHighlightClick)
+  const onSelectionErrorRef = React.useRef(options.onSelectionError)
+  const navigationBlockedRef = React.useRef(options.navigationBlocked ?? false)
   const fallbackTitleRef = React.useRef(options.fallbackTitle)
 
   React.useEffect(() => {
     settingsRef.current = settings
     onEscapeRef.current = options.onEscape
     onOpenNoteRef.current = options.onOpenNote
+    onContentPointerDownRef.current = options.onContentPointerDown
+    onTextSelectedRef.current = options.onTextSelected
+    onHighlightClickRef.current = options.onHighlightClick
+    onSelectionErrorRef.current = options.onSelectionError
+    navigationBlockedRef.current = options.navigationBlocked ?? false
     fallbackTitleRef.current = options.fallbackTitle
-  }, [settings, options.onEscape, options.onOpenNote, options.fallbackTitle])
+  }, [
+    settings,
+    options.onEscape,
+    options.onOpenNote,
+    options.onContentPointerDown,
+    options.onTextSelected,
+    options.onHighlightClick,
+    options.onSelectionError,
+    options.navigationBlocked,
+    options.fallbackTitle,
+  ])
 
   const [loadedFile, setLoadedFile] = React.useState<LoadedBookFile | null>(
     null
@@ -250,6 +276,11 @@ export function useReader(options: UseReaderOptions): UseReaderResult {
       fallbackTitle: fallbackTitleRef.current,
       onEscape: () => onEscapeRef.current?.(),
       onOpenNote: (text) => onOpenNoteRef.current?.(text),
+      onContentPointerDown: () => onContentPointerDownRef.current?.(),
+      onTextSelected: (selection) => onTextSelectedRef.current?.(selection),
+      onHighlightClick: (noteId) => onHighlightClickRef.current?.(noteId),
+      onSelectionError: (message) => onSelectionErrorRef.current?.(message),
+      isNavigationBlocked: () => navigationBlockedRef.current,
     })
     engineRef.current = created
     appliedSettingsRef.current = {

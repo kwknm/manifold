@@ -204,7 +204,9 @@ test("PDF renders pages, navigates and stores page progress", async ({
 
   await page.goto(`/books/${book.id}/read`)
 
-  const canvas = page.locator("canvas")
+  const canvas = page
+    .locator("div.h-full.w-full.overflow-hidden canvas")
+    .first()
   await expect(canvas).toBeVisible({ timeout: 20_000 })
   const box = await canvas.boundingBox()
   expect(box?.width ?? 0).toBeGreaterThan(50)
@@ -248,7 +250,9 @@ test("single-page PDF stays at zero until explicitly marked finished", async ({
   const state = await installMockApi(page, [book])
 
   await page.goto(`/books/${book.id}/read`)
-  await expect(page.locator("canvas")).toBeVisible({ timeout: 20_000 })
+  await expect(
+    page.locator("div.h-full.w-full.overflow-hidden canvas").first()
+  ).toBeVisible({ timeout: 20_000 })
   await expect(progressbar(page)).toHaveAttribute("aria-valuenow", "0")
 
   await page.waitForTimeout(2000)

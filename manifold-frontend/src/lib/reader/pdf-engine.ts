@@ -1,5 +1,6 @@
 import {
   GlobalWorkerOptions,
+  TextLayer,
   getDocument,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
@@ -8,16 +9,39 @@ import {
 import workerSrc from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import rendererSrc from "pdfjs-dist/build/pdf.renderer.min.mjs?url"
 
-import { PDF_OPEN_TIMEOUT_MS } from "@/lib/reader/config"
+import {
+  ANNOTATION_TEXT_MAX_LENGTH,
+  decodeNoteLocation,
+} from "@/lib/reader/annotation-location"
+import {
+  PROGRESS_MAX_LOCATION_LENGTH,
+  PDF_OPEN_TIMEOUT_MS,
+} from "@/lib/reader/config"
+import {
+  FLASH_HIGHLIGHT_NAME,
+  HIGHLIGHT_DURATION_MS,
+  NOTES_HIGHLIGHT_NAME,
+  deleteCssHighlights,
+  getRangeBoundingRectInMainWindow,
+  hitTestHighlightRanges,
+  setCssHighlights,
+} from "@/lib/reader/css-highlights"
+import { decodeLocation } from "@/lib/reader/location-codec"
 import { READER_MESSAGES } from "@/lib/reader/messages"
 import { READER_PALETTES } from "@/lib/reader/reader-theme"
+import {
+  computeRangeCharOffsets,
+  resolveCharRange,
+} from "@/lib/reader/text-anchor"
 import type {
+  EngineHighlightItem,
   NavigationOrigin,
   ReaderEngine,
   ReaderLocation,
   ReaderSettings,
   ReaderSnapshot,
   ReaderTarget,
+  ReaderTextSelection,
   TocItem,
 } from "@/lib/reader/types"
 
@@ -33,6 +57,9 @@ type OutlineNode = {
 
 export type PdfEngineOptions = {
   blob: Blob
+  onTextSelected?: (selection: ReaderTextSelection) => void
+  onHighlightClick?: (noteId: string) => void
+  onSelectionError?: (message: string) => void
 }
 
 function clampPage(page: number, total: number) {
@@ -49,9 +76,19 @@ export function computePdfPercent(page: number, totalPages: number) {
 
 export class PdfEngine implements ReaderEngine {
   private readonly blob: Blob
+  private readonly onTextSelected?: (selection: ReaderTextSelection) => void
+  private readonly onHighlightClick?: (noteId: string) => void
+  private readonly onSelectionError?: (message: string) => void
   private container: HTMLElement | null = null
   private wrapper: HTMLDivElement | null = null
+  private pageBox: HTMLDivElement | null = null
   private canvas: HTMLCanvasElement | null = null
+  private textLayerDiv: HTMLDivElement | null = null
+  private activeTextLayer: TextLayer | null = null
+  private highlights: readonly EngineHighlightItem[] = []
+  private pdfRanges = new Map<string, Range>()
+  private selectionTimer: ReturnType<typeof setTimeout> | null = null
+  private flashTimer: ReturnType<typeof setTimeout> | null = null
   private loadingTask: PDFDocumentLoadingTask | null = null
   private pdfDoc: PDFDocumentProxy | null = null
   private numPages = 0
@@ -76,6 +113,9 @@ export class PdfEngine implements ReaderEngine {
 
   constructor(options: PdfEngineOptions) {
     this.blob = options.blob
+    this.onTextSelected = options.onTextSelected
+    this.onHighlightClick = options.onHighlightClick
+    this.onSelectionError = options.onSelectionError
   }
 
   getSnapshot = (): ReaderSnapshot => this.snapshot
@@ -167,7 +207,8 @@ export class PdfEngine implements ReaderEngine {
       seq !== this.renderSeq ||
       !this.pdfDoc ||
       !this.canvas ||
-      !this.wrapper
+      !this.wrapper ||
+      !this.pageBox
     ) {
       return
     }
@@ -185,6 +226,30 @@ export class PdfEngine implements ReaderEngine {
 
       if (this.disposed || seq !== this.renderSeq) {
         return
+      }
+
+      try {
+        this.activeTextLayer?.cancel()
+      } catch {
+        // Text layer may already be cancelled.
+      }
+      this.activeTextLayer = null
+      this.textLayerDiv = null
+      for (const element of Array.from(
+        this.pageBox.querySelectorAll(":scope > .textLayer")
+      )) {
+        element.remove()
+      }
+
+      const win = this.pageBox.ownerDocument.defaultView
+      if (win) {
+        deleteCssHighlights(win, NOTES_HIGHLIGHT_NAME)
+        deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+      }
+      this.pdfRanges.clear()
+      if (this.flashTimer !== null) {
+        clearTimeout(this.flashTimer)
+        this.flashTimer = null
       }
 
       const page = await this.pdfDoc.getPage(this.currentPage)
@@ -212,6 +277,10 @@ export class PdfEngine implements ReaderEngine {
       this.canvas.style.width = `${Math.floor(baseViewport.width * safeScale)}px`
       this.canvas.style.height = `${Math.floor(baseViewport.height * safeScale)}px`
       this.canvas.style.display = "block"
+      this.pageBox.style.width = this.canvas.style.width
+      this.pageBox.style.height = this.canvas.style.height
+
+      const textContentPromise = page.getTextContent().catch(() => null)
 
       const renderTask = page.render({ canvas: this.canvas, viewport })
       this.renderTask = renderTask
@@ -230,6 +299,75 @@ export class PdfEngine implements ReaderEngine {
         if (this.renderTask === renderTask) {
           this.renderTask = null
         }
+      }
+
+      if (this.disposed || seq !== this.renderSeq || !this.pageBox) {
+        return
+      }
+
+      let tlDiv: HTMLDivElement | null = null
+      try {
+        const textContent = await textContentPromise
+        if (
+          textContent &&
+          !this.disposed &&
+          seq === this.renderSeq &&
+          this.pageBox
+        ) {
+          const pageBox = this.pageBox
+          for (const element of Array.from(
+            pageBox.querySelectorAll(":scope > .textLayer")
+          )) {
+            element.remove()
+          }
+          this.textLayerDiv = null
+
+          const div = pageBox.ownerDocument.createElement("div")
+          div.className = "textLayer"
+          tlDiv = div
+          const layerViewport = page.getViewport({ scale: safeScale })
+          const userUnit = layerViewport.userUnit || 1
+          div.style.setProperty("--scale-factor", String(safeScale))
+          div.style.setProperty("--user-unit", String(userUnit))
+          div.style.setProperty(
+            "--total-scale-factor",
+            String(safeScale * userUnit)
+          )
+          div.style.setProperty("--scale-round-x", "1px")
+          div.style.setProperty("--scale-round-y", "1px")
+          pageBox.appendChild(div)
+
+          const textLayer = new TextLayer({
+            textContentSource: textContent,
+            container: div,
+            viewport: layerViewport,
+          })
+          this.activeTextLayer = textLayer
+          try {
+            await textLayer.render()
+          } finally {
+            if (this.activeTextLayer === textLayer) {
+              this.activeTextLayer = null
+            }
+          }
+
+          if (
+            !this.disposed &&
+            seq === this.renderSeq &&
+            div.parentElement === pageBox
+          ) {
+            this.textLayerDiv = div
+            tlDiv = null
+            this.applyPdfHighlights()
+          } else {
+            div.remove()
+            tlDiv = null
+          }
+        }
+      } catch {
+        // Text layer errors/cancellation must never fail canvas reading.
+        tlDiv?.remove()
+        tlDiv = null
       }
 
       if (!this.disposed && seq === this.renderSeq && this.pdfDoc) {
@@ -254,6 +392,12 @@ export class PdfEngine implements ReaderEngine {
   private enqueueRender(): Promise<void> {
     if (this.disposed) {
       return Promise.resolve()
+    }
+
+    try {
+      this.activeTextLayer?.cancel()
+    } catch {
+      // Text layer may already be cancelled.
     }
 
     this.renderSeq += 1
@@ -314,14 +458,26 @@ export class PdfEngine implements ReaderEngine {
     wrapper.style.padding = "12px"
     wrapper.style.boxSizing = "border-box"
 
+    const pageBox = document.createElement("div")
+    pageBox.style.position = "relative"
+    pageBox.style.flexShrink = "0"
+    pageBox.style.boxShadow = "0 2px 16px rgba(0,0,0,0.18)"
+
     const canvas = document.createElement("canvas")
     canvas.style.display = "block"
-    canvas.style.boxShadow = "0 2px 16px rgba(0,0,0,0.18)"
-    wrapper.appendChild(canvas)
+    pageBox.appendChild(canvas)
+    wrapper.appendChild(pageBox)
     container.replaceChildren(wrapper)
     this.wrapper = wrapper
+    this.pageBox = pageBox
     this.canvas = canvas
     this.applyPalette()
+
+    wrapper.ownerDocument.addEventListener(
+      "selectionchange",
+      this.handleSelectionChange
+    )
+    wrapper.addEventListener("click", this.handleWrapperClick)
 
     try {
       const buffer = await this.blob.arrayBuffer()
@@ -424,6 +580,231 @@ export class PdfEngine implements ReaderEngine {
     }
   }
 
+  private handleSelectionChange = (): void => {
+    const container = this.textLayerDiv
+    if (this.disposed || !container) {
+      return
+    }
+
+    const doc = container.ownerDocument
+    const selection = doc.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      return
+    }
+
+    const range = selection.getRangeAt(0)
+    if (!container.contains(range.commonAncestorContainer)) {
+      return
+    }
+
+    if (this.selectionTimer !== null) {
+      clearTimeout(this.selectionTimer)
+    }
+    this.selectionTimer = setTimeout(() => {
+      this.selectionTimer = null
+      this.capturePdfSelection()
+    }, 80)
+  }
+
+  private capturePdfSelection(): void {
+    if (this.disposed || !this.textLayerDiv) {
+      return
+    }
+
+    const container = this.textLayerDiv
+    const doc = container.ownerDocument
+    const selection = doc.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      return
+    }
+
+    const range = selection.getRangeAt(0)
+    if (!container.contains(range.commonAncestorContainer)) {
+      return
+    }
+
+    let offsets: { start: number; end: number }
+    try {
+      offsets = computeRangeCharOffsets(container, range, doc)
+    } catch {
+      return
+    }
+    if (offsets.end <= offsets.start) {
+      return
+    }
+
+    const quote = range.toString()
+    if (!quote.trim()) {
+      return
+    }
+    if (quote.length > ANNOTATION_TEXT_MAX_LENGTH) {
+      selection.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.selectionTooLong)
+      return
+    }
+
+    const locationJson = JSON.stringify({
+      type: "pdf",
+      page: this.currentPage,
+      start: offsets.start,
+      end: offsets.end,
+    })
+    if (locationJson.length > PROGRESS_MAX_LOCATION_LENGTH) {
+      selection.removeAllRanges()
+      this.onSelectionError?.(READER_MESSAGES.locationTooLong)
+      return
+    }
+
+    const rect = getRangeBoundingRectInMainWindow(range, null)
+    this.onTextSelected?.({
+      locationType: "pdf",
+      locationJson,
+      quote,
+      rect,
+    })
+  }
+
+  clearSelection(): void {
+    try {
+      const doc =
+        this.textLayerDiv?.ownerDocument ??
+        this.wrapper?.ownerDocument ??
+        (typeof document !== "undefined" ? document : null)
+      doc?.getSelection()?.removeAllRanges()
+    } catch {
+      // The document may already be gone during teardown.
+    }
+  }
+
+  private applyPdfHighlights(): void {
+    const container = this.textLayerDiv
+    const rangesById = new Map<string, Range>()
+    const win = container?.ownerDocument.defaultView ?? null
+
+    if (container) {
+      for (const item of this.highlights) {
+        if (item.quote === null) {
+          continue
+        }
+        const location = decodeNoteLocation(item.locationJson, "pdf")
+        if (location?.type !== "pdf" || location.page !== this.currentPage) {
+          continue
+        }
+        const range = resolveCharRange(
+          container,
+          location.start,
+          location.end,
+          container.ownerDocument
+        )
+        if (range) {
+          rangesById.set(item.id, range)
+        }
+      }
+    }
+
+    this.pdfRanges = rangesById
+    if (win) {
+      setCssHighlights(win, NOTES_HIGHLIGHT_NAME, [...rangesById.values()])
+    }
+  }
+
+  setHighlights(items: readonly EngineHighlightItem[]): void {
+    this.highlights = [...items]
+    this.applyPdfHighlights()
+  }
+
+  private handleWrapperClick = (event: MouseEvent): void => {
+    if (!this.textLayerDiv || this.pdfRanges.size === 0) {
+      return
+    }
+
+    const doc = this.textLayerDiv.ownerDocument
+    const selection = doc.getSelection()
+    if (selection && !selection.isCollapsed) {
+      return
+    }
+
+    const noteId = hitTestHighlightRanges(
+      doc,
+      this.pdfRanges,
+      event.clientX,
+      event.clientY
+    )
+    if (noteId) {
+      this.onHighlightClick?.(noteId)
+    }
+  }
+
+  async reveal(locationJson: string, flash: boolean): Promise<void> {
+    const base = decodeLocation(locationJson, "pdf")
+    if (!base || base.type !== "pdf" || this.disposed) {
+      return
+    }
+
+    await this.goTo({ type: "pdf", page: base.page })
+
+    if (this.disposed) {
+      return
+    }
+
+    const wrapper = this.wrapper
+    if (!wrapper) {
+      return
+    }
+
+    const doc = this.textLayerDiv?.ownerDocument ?? wrapper.ownerDocument
+    const win = doc.defaultView
+    if (!win) {
+      return
+    }
+
+    const anchor = decodeNoteLocation(locationJson, "pdf")
+    const range =
+      anchor?.type === "pdf" && this.textLayerDiv
+        ? resolveCharRange(
+            this.textLayerDiv,
+            anchor.start,
+            anchor.end,
+            doc
+          )
+        : null
+
+    if (range) {
+      const rect = range.getBoundingClientRect()
+      const wrapperRect = wrapper.getBoundingClientRect()
+      const maxScrollTop = Math.max(
+        0,
+        wrapper.scrollHeight - wrapper.clientHeight
+      )
+      const targetTop = Math.min(
+        maxScrollTop,
+        Math.max(
+          0,
+          wrapper.scrollTop +
+            (rect.top - wrapperRect.top) -
+            wrapper.clientHeight * 0.25
+        )
+      )
+      wrapper.scrollTo({ top: targetTop, behavior: "auto" })
+    }
+
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+    deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+    if (flash && range) {
+      setCssHighlights(win, FLASH_HIGHLIGHT_NAME, [range])
+      const flashTimer = setTimeout(() => {
+        deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+        if (this.flashTimer === flashTimer) {
+          this.flashTimer = null
+        }
+      }, HIGHLIGHT_DURATION_MS)
+      this.flashTimer = flashTimer
+    }
+  }
+
   private async navigateTo(page: number, origin: NavigationOrigin) {
     if (this.disposed || !this.pdfDoc) {
       return
@@ -507,6 +888,38 @@ export class PdfEngine implements ReaderEngine {
       clearTimeout(this.resizeTimer)
       this.resizeTimer = null
     }
+    if (this.selectionTimer !== null) {
+      clearTimeout(this.selectionTimer)
+      this.selectionTimer = null
+    }
+    if (this.flashTimer !== null) {
+      clearTimeout(this.flashTimer)
+      this.flashTimer = null
+    }
+
+    const wrapper = this.wrapper
+    const doc = wrapper?.ownerDocument ?? null
+    const win = doc?.defaultView ?? null
+    if (doc && wrapper) {
+      doc.removeEventListener(
+        "selectionchange",
+        this.handleSelectionChange
+      )
+      wrapper.removeEventListener("click", this.handleWrapperClick)
+    }
+    try {
+      this.activeTextLayer?.cancel()
+    } catch {
+      // Text layer may already be cancelled.
+    }
+    this.activeTextLayer = null
+    if (win) {
+      deleteCssHighlights(win, NOTES_HIGHLIGHT_NAME)
+      deleteCssHighlights(win, FLASH_HIGHLIGHT_NAME)
+    }
+    this.pdfRanges.clear()
+    this.textLayerDiv = null
+    this.pageBox = null
 
     this.resizeObserver?.disconnect()
     this.resizeObserver = null
@@ -524,7 +937,7 @@ export class PdfEngine implements ReaderEngine {
       await loadingTask.destroy().catch(() => undefined)
     }
 
-    this.wrapper?.remove()
+    wrapper?.remove()
     this.wrapper = null
     this.canvas = null
     this.container?.replaceChildren()

@@ -95,7 +95,7 @@ public sealed class CatalogApiFactory : WebApplicationFactory<Program>
         using var scope = Services.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
         await context.Database.ExecuteSqlRawAsync(
-            "TRUNCATE TABLE \"ReadingPlanDays\", \"ReadingPlans\", \"ReadingProgress\", \"Books\", \"Authors\", \"Tags\" CASCADE");
+            "TRUNCATE TABLE \"Bookmarks\", \"BookNotes\", \"ReadingPlanDays\", \"ReadingPlans\", \"ReadingProgress\", \"Books\", \"Authors\", \"Tags\" CASCADE");
     }
 
     public async Task<Guid> SeedBookAsync(

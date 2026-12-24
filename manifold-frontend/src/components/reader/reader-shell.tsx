@@ -3,8 +3,11 @@ import {
   RiArrowLeftLine,
   RiArrowLeftSLine,
   RiArrowRightSLine,
+  RiBookmarkFill,
+  RiBookmarkLine,
   RiListUnordered,
   RiSettings3Line,
+  RiStickyNoteLine,
 } from "@remixicon/react"
 
 import { ReaderSettingsPanel } from "@/components/reader/reader-settings"
@@ -47,6 +50,10 @@ export type ReaderShellProps = {
   onMarkReading: () => void
   onResetProgress: () => void
   onSettingsChange: (settings: ReaderSettings) => void
+  isCurrentPositionBookmarked: boolean
+  isBookmarkPending: boolean
+  onToggleBookmark: () => void
+  onOpenAnnotations: () => void
   overlay?: React.ReactNode
   children?: React.ReactNode
 }
@@ -70,6 +77,10 @@ export function ReaderShell({
   onMarkReading,
   onResetProgress,
   onSettingsChange,
+  isCurrentPositionBookmarked,
+  isBookmarkPending,
+  onToggleBookmark,
+  onOpenAnnotations,
   overlay,
   children,
 }: ReaderShellProps) {
@@ -148,6 +159,38 @@ export function ReaderShell({
         >
           {percent === null ? "—" : `${Math.round(percent)}%`}
         </span>
+
+        <Button
+          aria-label={
+            isCurrentPositionBookmarked
+              ? READER_MESSAGES.removeBookmark
+              : READER_MESSAGES.addBookmark
+          }
+          aria-pressed={isCurrentPositionBookmarked}
+          disabled={
+            snapshot.phase !== "ready" ||
+            snapshot.location === null ||
+            isBookmarkPending
+          }
+          onClick={onToggleBookmark}
+          size="icon-sm"
+          variant="ghost"
+        >
+          {isCurrentPositionBookmarked ? (
+            <RiBookmarkFill />
+          ) : (
+            <RiBookmarkLine />
+          )}
+        </Button>
+
+        <Button
+          aria-label={READER_MESSAGES.annotations}
+          onClick={onOpenAnnotations}
+          size="icon-sm"
+          variant="ghost"
+        >
+          <RiStickyNoteLine />
+        </Button>
 
         <Button
           aria-label={READER_MESSAGES.contents}

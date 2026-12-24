@@ -43,6 +43,8 @@ public static class ServiceCollectionExtensions
         builder.Services.AddScoped<ITagService, TagService>();
         builder.Services.AddScoped<IReadingVolumeService, ReadingVolumeService>();
         builder.Services.AddScoped<IReadingPlanService, ReadingPlanService>();
+        builder.Services.AddScoped<IBookmarkService, BookmarkService>();
+        builder.Services.AddScoped<IBookNoteService, BookNoteService>();
 
         builder.Services.Configure<ReadingVolumeOptions>(
             builder.Configuration.GetSection(ReadingVolumeOptions.SectionName));

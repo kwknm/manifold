@@ -39,6 +39,26 @@ export type ReaderSnapshot = {
   error: string | null
 }
 
+export type ReaderTextSelection = {
+  locationType: BookFormat
+  locationJson: string
+  quote: string
+  rect: {
+    top: number
+    left: number
+    right: number
+    bottom: number
+    width: number
+    height: number
+  }
+}
+
+export type EngineHighlightItem = {
+  id: string
+  locationJson: string
+  quote: string | null
+}
+
 export interface ReaderEngine {
   mount(
     container: HTMLElement,
@@ -49,6 +69,9 @@ export interface ReaderEngine {
   goTo(target: ReaderTarget): Promise<void>
   next(): Promise<void>
   prev(): Promise<void>
+  setHighlights(items: readonly EngineHighlightItem[]): void
+  reveal(locationJson: string, flash: boolean): Promise<void>
+  clearSelection(): void
 
   getSnapshot(): ReaderSnapshot
   subscribe(listener: () => void): () => void

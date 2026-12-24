@@ -4,6 +4,16 @@ option csharp_namespace = "Shared.Protos";
 
 service Metadata {
   rpc FetchBookMetadata (MetadataRequest) returns (MetadataResponse);
+  rpc GetReadingStats (ReadingStatsRequest) returns (ReadingStatsResponse);
+}
+
+message ReadingStatsRequest {
+  string file_id = 1;
+}
+
+message ReadingStatsResponse {
+  int32 word_count = 1;
+  bool word_count_is_estimated = 2;
 }
 
 message MetadataRequest {
@@ -18,4 +28,6 @@ message MetadataResponse {
   optional string isbn = 3;
   optional int32 page_count = 4;
   optional string cover_file_id = 5;
+  int32 word_count = 6;
+  bool word_count_is_estimated = 7;
 }

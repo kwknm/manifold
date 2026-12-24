@@ -18,7 +18,7 @@ public static class EpubArchiveGuard
     /// Returns <c>null</c> when the archive is within the limits, otherwise the error to report.
     /// The stream is left at the position it had on entry.
     /// </summary>
-    public static Error? Validate(Stream stream)
+    public static Error? Validate(Stream stream, CancellationToken ct = default)
     {
         var position = stream.CanSeek ? stream.Position : 0;
 
@@ -42,7 +42,7 @@ public static class EpubArchiveGuard
                     description: $"Archive expands beyond {UploadLimits.MaxExpandedArchiveBytes} bytes.");
             }
 
-            return MeasureExpansion(archive);
+            return MeasureExpansion(archive, ct);
         }
         catch (InvalidDataException ex)
         {
@@ -64,17 +64,19 @@ public static class EpubArchiveGuard
     /// is exceeded. Costs one extra pass over the archive and is what makes the declared sizes
     /// above irrelevant to an attacker.
     /// </summary>
-    private static Error? MeasureExpansion(ZipArchive archive)
+    private static Error? MeasureExpansion(ZipArchive archive, CancellationToken ct)
     {
         var buffer = new byte[ReadBufferSize];
         long totalBytes = 0;
 
         foreach (var entry in archive.Entries)
         {
+            ct.ThrowIfCancellationRequested();
             using var entryStream = entry.Open();
 
             while (true)
             {
+                ct.ThrowIfCancellationRequested();
                 var read = entryStream.Read(buffer, 0, buffer.Length);
 
                 if (read == 0)

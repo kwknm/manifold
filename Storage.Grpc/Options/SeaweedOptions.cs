@@ -22,4 +22,12 @@ public sealed class SeaweedOptions
     /// SeaweedFS without TLS; production deployments must enable it.
     /// </summary>
     public bool PresignedUrlUseHttps { get; set; }
+
+    /// <summary>
+    /// Browser origins allowed to fetch objects from the books bucket.
+    /// </summary>
+    [Required]
+    [MinLength(1)]
+    public string[] CorsAllowedOrigins { get; set; } =
+        ["http://localhost:5173", "http://127.0.0.1:5173"];
 }

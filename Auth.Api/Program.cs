@@ -18,6 +18,7 @@ app.UseTrustedProxyHeaders();
 
 app.UseExceptionHandler();
 app.UseStatusCodePages();
+app.UseFrontendCors();
 
 if (app.Environment.IsDevelopment())
 {

@@ -6,6 +6,7 @@
   <Project Path="BookTracking.AppHost/BookTracking.AppHost.csproj" />
   <Project Path="BookTracking.ServiceDefaults/BookTracking.ServiceDefaults.csproj" />
   <Project Path="Catalog.Api/Catalog.Api.csproj" />
+  <Project Path="Catalog.Api.Tests/Catalog.Api.Tests.csproj" />
   <Project Path="Shared.Protos/Shared.Protos.csproj" />
   <Project Path="Shared/Shared.csproj" />
   <Project Path="Storage.Grpc/Storage.Grpc.csproj" />

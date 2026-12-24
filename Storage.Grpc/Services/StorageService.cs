@@ -1,6 +1,5 @@
 using Amazon.S3;
 using Amazon.S3.Model;
-using Amazon.S3.Util;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
 using Microsoft.EntityFrameworkCore;
@@ -240,7 +239,8 @@ public sealed class StorageService(
         {
             Url = url,
             FileName = storageFile.OriginalFileName,
-            ContentType = storageFile.ContentType
+            ContentType = storageFile.ContentType,
+            SizeBytes = storageFile.SizeBytes
         };
     }
 
@@ -384,19 +384,9 @@ public sealed class StorageService(
         }
     }
 
-    private async Task EnsureBucketExistsAsync(string bucketName, CancellationToken ct)
+    private Task EnsureBucketExistsAsync(string bucketName, CancellationToken ct)
     {
-        var bucketExists = await AmazonS3Util.DoesS3BucketExistV2Async(client, bucketName);
-
-        if (bucketExists)
-        {
-            return;
-        }
-
-        await client.PutBucketAsync(new PutBucketRequest
-        {
-            BucketName = bucketName
-        }, ct);
+        return BucketProvisioner.EnsureBucketExistsAsync(client, bucketName, ct);
     }
 
     private static string TruncateFileName(string fileName, int maxLength = 512)

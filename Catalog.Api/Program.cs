@@ -15,6 +15,7 @@ app.ApplyMigrations<CatalogDbContext>();
 
 app.UseExceptionHandler();
 app.UseStatusCodePages();
+app.UseFrontendCors();
 
 if (app.Environment.IsDevelopment())
 {
@@ -28,3 +29,5 @@ app.MapDefaultEndpoints();
 app.MapCarter();
 
 app.Run();
+
+public partial class Program;

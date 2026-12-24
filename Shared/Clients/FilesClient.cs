@@ -106,7 +106,7 @@ public class FilesClient(Files.FilesClient client) : IFilesClient
         var response = await client.GetPresignedUrlAsync(new PresignedUrlRequest { FileId = fileId.ToString() },
             cancellationToken: ct);
 
-        return new PresignedUrlResult(response.Url, response.FileName, response.ContentType);
+        return new PresignedUrlResult(response.Url, response.FileName, response.ContentType, response.SizeBytes);
     }
 
     public async Task<IReadOnlyDictionary<Guid, PresignedUrlResult>> GetPresignedUrlsAsync(
@@ -126,6 +126,6 @@ public class FilesClient(Files.FilesClient client) : IFilesClient
 
         return response.Urls.ToDictionary(
             pair => Guid.Parse(pair.Key),
-            pair => new PresignedUrlResult(pair.Value.Url, pair.Value.FileName, pair.Value.ContentType));
+            pair => new PresignedUrlResult(pair.Value.Url, pair.Value.FileName, pair.Value.ContentType, pair.Value.SizeBytes));
     }
 }

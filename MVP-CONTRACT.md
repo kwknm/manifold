@@ -21,6 +21,8 @@
 | JWT access-токены | Реализовано | HS256, проверка issuer/audience/lifetime/signature; секрет только из окружения |
 | Refresh-токены с ротацией | Реализовано | Атомарная ротация; обнаружение повторного использования; отзыв family |
 | Персональный каталог книг | Реализовано | CRUD; стабильная пагинация; изоляция по пользователю |
+| Онлайн-читалка и прогресс чтения | Реализовано (расширение MVP по задаче владельца) | EPUB, PDF, FB2 в браузере по presigned URL; прогресс в `Catalog.Api` |
+| Закладки и заметки | Реализовано (расширение MVP по задаче владельца) | Позиции, цитаты с подсветкой, комментарии в `Catalog.Api`, CRUD с изоляцией по пользователю |
 | Теги (цветные) | Реализовано | CRUD; уникальность имени в рамках пользователя; привязка к книгам |
 | Загрузка EPUB, FB2, PDF | Реализовано | Один файл за запрос; проверка типа и размера; контролируемые ошибки |
 | Извлечение метаданных | Реализовано | Title, авторы, ISBN, обложка, количество страниц |
@@ -44,7 +46,7 @@
 | Роли, админ-панель, модерация | Нет требований |
 | Публичные библиотеки, sharing книг | Нет требований |
 | Полнотекстовый поиск, рекомендации | Достаточно подстрочного поиска по title/author |
-| Полки, коллекции, прогресс чтения, закладки, заметки | Нет требований |
+| Полки, коллекции | Вне MVP; закладки, заметки и аннотации перенесены в объём задачи владельца |
 | Импорт из внешних каталогов, конвертация форматов | Нет требований |
 | Редактирование и загрузка пользовательских обложек | Нет требований |
 | Дополнительные форматы (MOBI, AZW, DOCX, RTF и т. п.) | Вне заявленных EPUB/FB2/PDF |
@@ -261,12 +263,21 @@
 | GET | `/api/catalog/books/{id}/file` | Bearer | 200 `BookFileResponse` | 401, 404, 502, 503 |
 | PATCH | `/api/catalog/books/{id}` | Bearer | 200 `BookResponse` | 400, 401, 404 |
 | DELETE | `/api/catalog/books/{id}` | Bearer | 204 | 401, 404 |
+| GET | `/api/catalog/books/{id}/progress` | Bearer | 200 `ReadingProgressResponse` / 204 | 401, 404 |
+| PUT | `/api/catalog/books/{id}/progress` | Bearer | 200 `ReadingProgressResponse` | 400, 401, 404 |
+| DELETE | `/api/catalog/books/{id}/progress` | Bearer | 204 | 401, 404 |
+| GET | `/api/catalog/books/continue-reading?limit=6` | Bearer | 200 `ContinueReadingItemResponse[]` | 401 |
 
 `BookResponse`: `id`, `title`, `authors[]`, `isbn`, `pageCount`, `coverUrl`, `tags[]`, `userId`.
+`BookFileResponse`: `url`, `fileName`, `contentType`, `sizeBytes` (`sizeBytes` — аддитивное поле).
 
 - `pageCount` — **новое аддитивное поле** (BE-024). `null` означает «неизвестно».
 - `userId` сохраняется для обратной совместимости (D-14).
 - `Paged<BookResponse>`: `items`, `page`, `pageSize`, `totalCount`, `totalPages`, `hasNextPage`.
+- Прогресс чтения привязан к `(UserId, BookId)` уникальным индексом, владение книгой проверяется до чтения/записи (`404` для чужой/отсутствующей книги). `DELETE` возвращает книгу в `unread` и идемпотентен.
+- `ReadingProgressResponse`: `locationType` (`epub`/`pdf`/`fb2`), `locationVersion` (`1`), `location` (opaque JSON-строка ≤2048, backend её не парсит), `percent` (`0…100`, округление до 2 знаков), `status` (`reading`/`finished`), `updatedAt` (UTC, только серверное).
+- `PUT /progress` — идемпотентный upsert; `percent: null` обновляет локацию без перезаписи сохранённого процента. `LocationVersion` проверяется как `Equal(1)`, `LocationType`/`Status` — по allowlist, `Percent` вне `0…100` даёт `400` без clamp.
+- `GET /continue-reading` возвращает книги только текущего пользователя со статусом `reading`, сортировка `UpdatedAt DESC, Id ASC`, `limit` clamp `1…20` (по умолчанию `6`); сбой подписи обложек не ломает ответ (`coverUrl: null`).
 
 ### 6.3. Upload
 
@@ -394,6 +405,7 @@
 | Два создания тега с одним именем | Один успешен, второй — 409 (BE-020) |
 | Два создания одного автора | Без дубликата (BE-022) |
 | Пагинация при одинаковых title | Без дублей/пропусков (BE-021) |
+| Два первых `PUT /books/{id}/progress` | Upsert без 500/409: `ChangeTracker.Clear()` и один retry по уникальному индексу, в таблице одна строка |
 
 ---
 
@@ -562,3 +574,71 @@
 10. Дополнительные форматы.
 11. Кэширование/CDN обложек.
 12. Audit log и удаление аккаунта.
+
+---
+
+## 16. Планирование времени чтения
+
+Планы чтения живут в `Catalog.Api` и `catalog-db` (без нового сервиса, БД и брокера). Один активный план на пару «пользователь + книга», уникальный фильтрованный индекс по `Status = 'active'`. При удалении книги план и дни удаляются каскадом `ON DELETE CASCADE` в той же транзакции, что и прогресс.
+
+### 16.1. Объём книги в словах
+
+- EPUB: только локальные HTML-документы (`Content.Html.Local`); удаляются комментарии, `<script>`, `<style>`, `<noscript>`, `<head>` вместе с содержимым, остальные теги заменяются пробелом, HTML-сущности декодируются. Сноски и заголовки в теле считаются.
+- FB2 / FB2.ZIP: текстовые узлы всех `<body>` (включая сноски и заголовки), без `<description>` и `<binary>`; соседние узлы разделяются пробелом.
+- Токен для EPUB и FB2 один: `[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’\-][\p{L}\p{N}\p{M}]+)*`. Числа считаются словами, дефисные и апострофные слова — один токен.
+- PDF: `page_count × 250` слов, `word_count_is_estimated = true`; при `page_count <= 0` объём не определён. Текстовый слой не извлекается.
+- Для EPUB/FB2 `word_count_is_estimated = false`; ноль — валидный результат разбора, но план по нему не строится (`422 BookVolumeUnavailable`).
+- Новые книги получают объём при загрузке (`FetchBookMetadata` → `MetadataResponse.word_count` / `word_count_is_estimated`, `WordCountStatus = Ready`).
+- Старые книги: `GET /api/catalog/books/{id}/reading-volume` переводит `NotRequested`/просроченный `Failed` в `Pending` и будит фоновый обработчик. Single-flight на книгу, захват через `FOR UPDATE SKIP LOCKED` с lease, таймаут `ReadingVolume:TimeoutSeconds` (10–600, по умолчанию 120), параллелизм `ReadingVolume:MaxConcurrent` (по умолчанию 1). Ошибка сохраняет `Failed`, `FailureCount++`, `RetryAt = now + min(30s·2^(n-1), 1h)`; сырой текст ошибки наружу не отдаётся. При старте хоста и истечении lease зависшие `Running` возвращаются в `Pending`.
+- `GetReadingStats(file_id)` читает первый чанк `DownloadFile` и определяет формат через `BookFormats.Resolve(file_name, content_type)`; несовпадение расширения и MIME — `InvalidArgument`, разбор не запускается и поток не дочитывается. Обложка не извлекается.
+
+### 16.2. Планировщик
+
+Детерминированный расчёт по дням в часовом поясе плана (`timeZone`, IANA, после создания неизменяем). «Сегодня» — `DateOnly` в поясе плана. Проценты чтения (`numeric(5,2)`):
+
+```text
+readWords = isFinished ? wordCount : clamp(floor(wordCount * percent / 100), 0, wordCount)
+remainingWords = wordCount - readWords
+```
+
+Горизонт — 365 календарных дней от `planningFrom = max(startDate, today)`. Дни с эффективными минутами 0 (weekday или override) пропускаются. `plannedWords = min(availableMinutes * wpm, remainingWords)`, `plannedMinutes = ceil(plannedWords / wpm)`; слова дней не превышают `WordCount`, последний `EndWord = WordCount`. Старт нового плана/предпросмотра — `today <= startDate <= today + 365`; дедлайн нового плана `startDate <= deadline <= startDate + 364`, для `PUT` существующего `planningFrom <= deadline <= planningFrom + 364`.
+
+Если дедлайн/горизонт недостижим: `feasible = false`, `reason = deadline | horizon`, `shortfallMinutes = max(0, ceil(remainingWords / wpm) − сумма эффективных минут окна)`, для дедлайна возвращается `projectedFinishDate` в пределах горизонта или `null`. `suggestedExtraMinutesPerDay` ищется бинарным поиском минимального целого `e` (0–720) такого, что `sum(min(720, minutes_i + e)) >= requiredMinutes` по активным дням окна; если запаса до 720 не хватает — `null` и предупреждение. Недостижимый план не сохраняется (`422`). Если в окне нет активных дней — `422 ReadingPlan.NoAvailableMinutes`.
+
+Статусы дней не хранятся и сравниваются в словах: `done` при `isFinished || readWords >= EndWord` (приоритет), иначе `overdue` (`date < today`), `today` или `upcoming`. Проценты дня — только отображение: `round(words * 100 / wordCount, 2, AwayFromZero)`.
+
+### 16.3. Обновление и API
+
+- `PUT /plan` и `POST /plan/recalculate` пересобирают только дни с `Date >= todayInPlanTz`; прошедшие дни остаются в истории. Условия и `FinishDate` обновляются, пересчёт идёт от текущих `readWords`.
+- `startDate` существующего плана можно оставить прежним (даже в прошлом) или перенести в `[today, today + 365]`; иной старт в прошлом — `422`.
+- Override дат: дубликаты — `400`; минуты 0–720; для нового плана дата в окне `[planningFrom, horizonEnd]` и не позже дедлайна; в `PUT` даты раньше `today` игнорируются и не сохраняются, остальные проверяются так же. Старые сохранённые override вне нового окна удаляются.
+- Завершение книги (`progress.status == finished` или `readWords == wordCount`) закрывает активный план (`Status = completed`, `CompletedAt = now`) в той же транзакции, что и `PutReadingProgress`; `GET /plan` идемпотентно закрывает такой план. `PUT`/`recalculate` для завершённой книги отвечают `409 BookFinished`.
+- Эндпоинты (через gateway `/api/catalog`): `GET /books/{bookId}/reading-volume`, `POST /books/{bookId}/plan/preview`, `PUT /books/{bookId}/plan`, `GET /books/{bookId}/plan`, `POST /books/{bookId}/plan/recalculate`, `DELETE /books/{bookId}/plan`, `GET /books/plans/today`.
+- `GET /books/plans/today` — сводка «Сегодня» по всем активным планам пользователя (виджет `Today` на главной библиотеки): авторизация обязательна, всегда `200`; при отсутствии активных планов `items: []` и нулевые суммы. Берутся все планы со `Status = 'active'` текущего пользователя, книга проверяется по `UserId`. Если книга завершена (`progress.status == 'finished'` или `readWords == wordCount`), план идемпотентно закрывается (`completed`, `CompletedAt = now`) и исключается из выдачи. `today`, `todayGoalWords`, `todayRemainingWords`, `todayGoalMinutes` считаются по тем же формулам, что `GET /plan`, в поясе `timeZone` каждого плана; планы без строки дня на `today` (выходной или будущий `startDate`) включаются с нулевыми целями. `todayRemainingMinutes = ceil(todayRemainingWords / wordsPerMinute)` на элемент; остаток зажимается `>= 0` внутри каждого плана, затем суммируется (без взаимозачёта между книгами), суммы верхнего уровня — суммы элементов. Порядок `items`: `finishDate` ASC, `title` (Ordinal) ASC, `bookId` ASC. `BookMetadata.Grpc` не вызывается (снимок `WordCount`); обложки — батч `GetPresignedUrlsAsync`, при сбое хранилища `coverUrl = null` без ошибки запроса.
+- `GET /plan` и мутации плана не обращаются к `BookMetadata.Grpc`: активный план хранит снимок `WordCount` и `WordCountIsEstimated`. `GET` возвращает `204`, если активного плана нет; после пересчёта/чтения статусы и цель на сегодня (`todayGoalWords`, `todayRemainingWords`) считаются по актуальному прогрессу.
+- Ошибки: `404` для чужой/несуществующей книги или плана; `409` с `code: PlanConflict | BookFinished | BookVolumePending | BookVolumeFailed` (`retryAfterSeconds` для объёмов); `422` для недостижимых/некорректных условий окна; `400` для ошибок валидации полей. Имя файла/тип контента клиент не передаёт в `GetReadingStats`.
+
+---
+
+## 17. Закладки и заметки
+
+Закладки и заметки живут в `Catalog.Api` и `catalog-db` (без нового сервиса, БД и proto). Две таблицы:
+
+- `Bookmarks`: `Id uuid PK`, `UserId uuid`, `BookId uuid FK → Books ON DELETE CASCADE`, `LocationType varchar(16)`, `LocationVersion int`, `Location varchar(2048)`, `CreatedAt timestamptz`; неуникальный индекс `IX_Bookmarks_UserId_BookId` (без индекса по `Location`).
+- `BookNotes`: `Id uuid PK`, `UserId uuid`, `BookId uuid FK → Books ON DELETE CASCADE`, `LocationType varchar(16)`, `LocationVersion int`, `Location varchar(2048)`, `Quote varchar(4000) NULL`, `Comment varchar(4000) NULL`, `CreatedAt timestamptz`, `UpdatedAt timestamptz`; неуникальный индекс `IX_BookNotes_UserId_BookId`.
+
+Инварианты и валидация:
+- `LocationType` — `epub | pdf | fb2`; `LocationVersion = 1`; `Location` — непустая не-пробельная непрозрачная JSON-строка ≤2048 символов. Бэкенд её не парсит и сохраняет как прислана.
+- `Quote` и `Comment` — nullable, длина проверяется до trim (≤4000 каждый); хотя бы одно поле должно быть непустым после trim. При сохранении значения тримятся, пустые/пробельные становятся `null`.
+- Заметка = позиция + необязательная цитата + необязательный комментарий; `PUT` меняет только `Quote`, `Comment`, `UpdatedAt`, позиция и `CreatedAt` неизменны.
+- Закладка = только позиция. Повторный `POST /books/{bookId}/bookmarks` для того же `(UserId, BookId, LocationType, Location)` возвращает существующую запись с `200`; новая — `201`. Уникальный индекс по `Location` не создаётся (длинные значения не помещаются в btree).
+- Все запросы фильтруют `BookId == bookId && UserId == userId`; существование и владение книгой проверяются до операции. Чужая/несуществующая книга или запись, либо запись с несовпадающим `bookId` в пути → `404` без раскрытия существования.
+- Ошибки сервиса возвращают ProblemDetails с `code` (`Bookmark.NotFound`, `Bookmark.FailedToCreate`, `BookNote.NotFound`, `BookNote.FailedToCreate`, `BookNote.FailedToUpdate`, `Book.NotFound`); ошибки валидации — `400` с `errors`. Без Bearer-токена — `401`.
+- Удаление книги каскадно удаляет её `Bookmarks` и `BookNotes` (`ON DELETE CASCADE`).
+
+Эндпоинты (через gateway `/api/catalog`, все `RequireAuthorization`): `GET/POST /books/{bookId}/bookmarks`, `DELETE /books/{bookId}/bookmarks/{bookmarkId}`, `GET/POST /books/{bookId}/notes`, `PUT/DELETE /books/{bookId}/notes/{noteId}`.
+
+Клиентские форматы `Location`:
+- Закладка — базовый `ReaderLocation`: `{ "type": "epub", "cfi": "..." }`, `{ "type": "pdf", "page": N }`, `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R }`.
+- Заметка добавляет якорь диапазона: EPUB — range CFI `{ "type": "epub", "cfi": "..." }`; PDF — `{ "type": "pdf", "page": N, "start": S, "end": E }` (символьные смещения в конкатенации `Text`-узлов `.textLayer`, `end > start`, не зависят от зума); FB2 — `{ "type": "fb2", "sectionIndex": I, "scrollRatio": R, "start": S, "end": E }` (смещения от начала текста `section[data-section-index="I"]`, `end > start`).
+- При переходе к заметке сначала используется точный диапазон, при его недоступности — базовая позиция. Позиция в читалке сохраняется как пользовательская навигация.

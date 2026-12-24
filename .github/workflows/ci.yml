@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+jobs:
+  backend-build-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: dotnet restore BookTracking.slnx
+      - run: dotnet build BookTracking.slnx --configuration Release --no-restore
+      - run: dotnet test BookTracking.slnx --configuration Release --no-build --filter 'FullyQualifiedName!~Tests.Integration'
+
+  backend-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: dotnet restore Catalog.Api.Tests/Catalog.Api.Tests.csproj
+      - run: dotnet build Catalog.Api.Tests/Catalog.Api.Tests.csproj --configuration Release --no-restore
+      - run: dotnet test Catalog.Api.Tests/Catalog.Api.Tests.csproj --configuration Release --no-build --filter 'FullyQualifiedName~Tests.Integration'
+        env:
+          CATALOG_TEST_CONNECTION_STRING: "Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=postgres"
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: manifold-frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: manifold-frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test
+      - run: npm run build
+        env:
+          VITE_API_BASE_URL: "/api"
+          VITE_STORAGE_ORIGINS: "http://localhost:8333,http://127.0.0.1:8333"
+
+  frontend-e2e:
+    needs: frontend
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    defaults:
+      run:
+        working-directory: manifold-frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: manifold-frontend/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npm run build
+        env:
+          VITE_API_BASE_URL: "/api"
+          VITE_STORAGE_ORIGINS: "http://localhost:8333,http://127.0.0.1:8333"
+      - run: npm run test:e2e -- --project=${{ matrix.browser }}
+        env:
+          PLAYWRIGHT_SKIP_BUILD: "1"
+          CI: "true"
+          VITE_API_BASE_URL: "/api"
+          VITE_STORAGE_ORIGINS: "http://localhost:8333,http://127.0.0.1:8333"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-${{ matrix.browser }}
+          path: |
+            manifold-frontend/playwright-report
+            manifold-frontend/test-results
+          retention-days: 7

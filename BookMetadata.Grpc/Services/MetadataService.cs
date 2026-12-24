@@ -8,6 +8,8 @@ using Metadata = Shared.Protos.Metadata;
 using Files = Shared.Protos.Files;
 using MetadataRequest = Shared.Protos.MetadataRequest;
 using MetadataResponse = Shared.Protos.MetadataResponse;
+using ReadingStatsRequest = Shared.Protos.ReadingStatsRequest;
+using ReadingStatsResponse = Shared.Protos.ReadingStatsResponse;
 using DownloadRequest = Shared.Protos.DownloadRequest;
 using FileChunk = Shared.Protos.FileChunk;
 using BookMetadataModel = BookMetadata.Parsers.BookMetadata;
@@ -49,6 +51,124 @@ public class MetadataService(
         return await ParseWithBudgetAsync(fileId, format, context);
     }
 
+    public override async Task<ReadingStatsResponse> GetReadingStats(
+        ReadingStatsRequest request, ServerCallContext context)
+    {
+        if (!Guid.TryParse(request.FileId, out var fileId))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid file id."));
+        }
+
+        var ct = context.CancellationToken;
+        using var call = filesClient.DownloadFile(
+            new DownloadRequest { FileId = fileId.ToString() }, cancellationToken: ct);
+
+        try
+        {
+            if (!await call.ResponseStream.MoveNext(ct))
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "The stored file is empty."));
+            }
+
+            var firstChunk = call.ResponseStream.Current;
+            var fileName = firstChunk.FileName;
+            var contentType = firstChunk.ContentType;
+
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Missing file name metadata."));
+            }
+
+            if (string.IsNullOrWhiteSpace(contentType))
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Missing content type metadata."));
+            }
+
+            // The file metadata comes from storage, never from the caller. A mismatch means
+            // the stored object and its metadata disagree, so do not guess a parser and do
+            // not read the rest of the stream.
+            var format = BookFormats.Resolve(fileName, contentType);
+            if (format is null)
+            {
+                logger.LogWarning(
+                    "Rejected reading stats request: unsupported or inconsistent format {ContentType} / {FileName}",
+                    contentType, fileName);
+                throw new RpcException(new Status(
+                    StatusCode.InvalidArgument,
+                    $"Unsupported file format. Expected one of: {BookFormats.DescribeAllowed()}."));
+            }
+
+            using var lease = await concurrencyLimiter.AcquireAsync(ct);
+            await using var spool = SpoolFile.Create();
+            long totalBytes = 0;
+
+            async Task WriteChunkAsync(FileChunk chunk)
+            {
+                var data = chunk.Data.Memory;
+                if (data.Length == 0)
+                {
+                    return;
+                }
+
+                totalBytes += data.Length;
+                if (totalBytes > UploadLimits.MaxBookFileSizeBytes)
+                {
+                    throw new RpcException(new Status(
+                        StatusCode.ResourceExhausted,
+                        $"File exceeds the maximum allowed size of {UploadLimits.MaxBookFileSizeBytes} bytes."));
+                }
+
+                await spool.WriteAsync(data, ct);
+            }
+
+            await WriteChunkAsync(firstChunk);
+
+            while (await call.ResponseStream.MoveNext(ct))
+            {
+                await WriteChunkAsync(call.ResponseStream.Current);
+            }
+
+            if (totalBytes == 0)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "The stored file is empty."));
+            }
+
+            spool.Position = 0;
+
+            var parser = new BookParser();
+            var result = parser.CountReadingStats(format, spool, ct);
+
+            if (result.IsError)
+            {
+                var error = result.FirstError;
+                logger.LogWarning(
+                    "Failed to count words for book {FileId} ({Format}): {ErrorCode} {ErrorDescription}",
+                    fileId, format.Kind, error.Code, error.Description);
+                throw new RpcException(new Status(
+                    MapErrorToStatusCode(error.Type), PublicErrorFor(error.Type)));
+            }
+
+            return new ReadingStatsResponse
+            {
+                WordCount = result.Value.WordCount,
+                WordCountIsEstimated = result.Value.WordCountIsEstimated
+            };
+        }
+        catch (RpcException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new RpcException(new Status(StatusCode.Cancelled, "Reading stats calculation was cancelled."));
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to calculate reading stats for file {FileId}", fileId);
+            throw new RpcException(new Status(StatusCode.Internal, "Failed to calculate reading stats."));
+        }
+    }
+
     private async Task<MetadataResponse> ParseWithBudgetAsync(
         Guid fileId,
         BookFormats.Format format,
@@ -86,7 +206,9 @@ public class MetadataService(
                 Authors = { metadata.Authors },
                 Isbn = metadata.Isbn,
                 PageCount = metadata.PageCount,
-                CoverFileId = coverFileId
+                CoverFileId = coverFileId,
+                WordCount = metadata.WordCount,
+                WordCountIsEstimated = metadata.WordCountIsEstimated
             };
         }
         catch (RpcException)

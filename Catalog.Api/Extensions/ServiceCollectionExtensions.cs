@@ -4,7 +4,9 @@ using Microsoft.AspNetCore.Http.Features;
 using Shared;
 using Shared.Clients;
 using Catalog.Api.Database;
+using Catalog.Api.Options;
 using Catalog.Api.Services;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shared.Extensions;
 using Shared.Protos;
 
@@ -29,6 +31,7 @@ public static class ServiceCollectionExtensions
         builder.Services.AddValidatorsFromAssembly(typeof(ServiceCollectionExtensions).Assembly);
 
         builder.Services.RegisterJwtOptions();
+        builder.Services.AddFrontendCors(builder.Configuration);
         builder.Services.AddJwtAuthentication(builder.Configuration);
         builder.Services.AddAuthorization();
 
@@ -38,6 +41,17 @@ public static class ServiceCollectionExtensions
         builder.Services.AddScoped<IMetadataClient, MetadataClient>();
         builder.Services.AddScoped<ICatalogService, CatalogService>();
         builder.Services.AddScoped<ITagService, TagService>();
+        builder.Services.AddScoped<IReadingVolumeService, ReadingVolumeService>();
+        builder.Services.AddScoped<IReadingPlanService, ReadingPlanService>();
+        builder.Services.AddScoped<IBookmarkService, BookmarkService>();
+        builder.Services.AddScoped<IBookNoteService, BookNoteService>();
+
+        builder.Services.Configure<ReadingVolumeOptions>(
+            builder.Configuration.GetSection(ReadingVolumeOptions.SectionName));
+        builder.Services.TryAddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<ReadingVolumeWorker>();
+        builder.Services.AddSingleton<IReadingVolumeWorker>(sp => sp.GetRequiredService<ReadingVolumeWorker>());
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<ReadingVolumeWorker>());
 
         builder.AddNpgsqlDbContext<CatalogDbContext>(connectionName: "catalog-db", null,
             options => { options.EnableDetailedErrors(); });

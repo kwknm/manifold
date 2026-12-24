@@ -253,3 +253,31 @@ export type TodayReadingPlans = {
   todayRemainingMinutes: number
   items: TodayReadingPlanItem[]
 }
+
+export type ReviewDto = {
+  id: string
+  bookId?: string | null
+  bookTitle: string
+  coverUrl?: string | null
+  authorName: string
+  content: string
+  rating: number
+  quotes: string[]
+  quoteNoteIds: string[]
+  likesCount: number
+  isLikedByMe: boolean
+  isMine: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export type ReviewLikeDto = {
+  likesCount: number
+  isLikedByMe: boolean
+}
+
+export type ReviewPayload = {
+  content: string
+  rating: number
+  quoteNoteIds: string[]
+}

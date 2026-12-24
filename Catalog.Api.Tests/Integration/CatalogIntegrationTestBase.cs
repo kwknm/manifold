@@ -29,15 +29,15 @@ public abstract class CatalogIntegrationTestBase(CatalogApiFactory factory) : IA
 
     public Task DisposeAsync() => Task.CompletedTask;
 
-    protected HttpClient CreateClientFor(Guid userId)
+    protected HttpClient CreateClientFor(Guid userId, string? userName = null)
     {
         var client = Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", CreateToken(userId));
+            "Bearer", CreateToken(userId, userName));
         return client;
     }
 
-    private static string CreateToken(Guid userId)
+    private static string CreateToken(Guid userId, string? userName = null)
     {
         var key = new SymmetricSecurityKey(
             Encoding.UTF8.GetBytes("integration-test-secret-key-1234567890abcdef"));
@@ -45,7 +45,11 @@ public abstract class CatalogIntegrationTestBase(CatalogApiFactory factory) : IA
         var token = new JwtSecurityToken(
             issuer: "BookTracking.Auth",
             audience: "BookTracking",
-            claims: [new Claim(ClaimTypes.NameIdentifier, userId.ToString())],
+            claims:
+            [
+                new Claim(ClaimTypes.NameIdentifier, userId.ToString()),
+                new Claim(ClaimTypes.Name, userName ?? $"user_{userId.ToString("N")[..10]}")
+            ],
             expires: DateTime.UtcNow.AddMinutes(5),
             signingCredentials: credentials);
 

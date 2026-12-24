@@ -13,6 +13,9 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options) : DbCo
     public DbSet<ReadingPlanDay> ReadingPlanDays => Set<ReadingPlanDay>();
     public DbSet<Bookmark> Bookmarks => Set<Bookmark>();
     public DbSet<BookNote> BookNotes => Set<BookNote>();
+    public DbSet<Review> Reviews => Set<Review>();
+    public DbSet<ReviewLike> ReviewLikes => Set<ReviewLike>();
+    public DbSet<ReviewQuote> ReviewQuotes => Set<ReviewQuote>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

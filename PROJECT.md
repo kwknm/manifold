@@ -64,9 +64,10 @@ Manifold — бэкенд-решение, построенное по микро
 - CRUD тегов (с цветом `ColorHex`), привязка тегов к книге (`TagIds`)
 - Прогресс чтения: `GET/PUT/DELETE /books/{id}/progress` и `GET /books/continue-reading`
 - Закладки и заметки: `GET/POST/DELETE /books/{id}/bookmarks`, `GET/POST/PUT/DELETE /books/{id}/notes`; позиции, цитаты и комментарии с фильтрацией по пользователю и каскадным удалением вместе с книгой
+- Рецензии: `GET /reviews`, `GET/POST /books/{id}/review`, `PUT/DELETE /reviews/{reviewId}`, `PUT/DELETE /reviews/{reviewId}/like`; одна рецензия пользователя на книгу своей библиотеки, оценка 0.5–5, свои цитаты, лайки; публичная лента для всех вошедших пользователей показывает `userName` автора рецензии, обложку, название, рецензию, оценку и цитаты без файла книги и без email/userId автора; каскадное удаление вместе с книгой
 - Планы чтения: `GET /books/plans/today` — сводка «Сегодня» по всем активным планам (виджет `Today` на главной библиотеки)
 - Книги и теги привязаны к `UserId` — изоляция данных пользователей
-- `manifold-frontend` — React-приложение: библиотека, загрузка и онлайн-читалка EPUB/PDF/FB2 с выделением цитат, подсветкой и панелью закладок и заметок
+- `manifold-frontend` — React-приложение: библиотека, страница `/reviews` с публичной лентой рецензий, загрузка и онлайн-читалка EPUB/PDF/FB2 с выделением цитат, подсветкой и панелью закладок и заметок
 
 ### BookMetadata.Grpc (gRPC)
 Извлечение метаданных из загруженных книг:
@@ -89,7 +90,7 @@ Aspire-оркестратор: PostgreSQL (3 базы), MinIO, gateway, все �
 ## Данные
 
 - `users-db` — пользователи и refresh-токены
-- `catalog-db` — книги (включая объём `WordCount` и статус фонового добора), теги, прогресс чтения (`ReadingProgress`), планы чтения (`ReadingPlans`, `ReadingPlanDays`), закладки (`Bookmarks`) и заметки (`BookNotes`)
+- `catalog-db` — книги (включая объём `WordCount` и статус фонового добора), теги, прогресс чтения (`ReadingProgress`), планы чтения (`ReadingPlans`, `ReadingPlanDays`), закладки (`Bookmarks`), заметки (`BookNotes`) и рецензии (`Reviews`, `ReviewLikes`, `ReviewQuotes`)
 - `storage-db` — метаданные файлов в SeaweedFS
 
 ## Как запустить

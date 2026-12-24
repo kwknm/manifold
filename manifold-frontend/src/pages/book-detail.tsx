@@ -15,6 +15,7 @@ import { toast } from "sonner"
 
 import { BookCover } from "@/components/book-cover"
 import { ReadingPlanBookCard } from "@/components/reading-plan/reading-plan-book-card"
+import { BookReviewSection } from "@/components/reviews/book-review-section"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -253,6 +254,8 @@ function BookDetails({ book }: { book: Book }) {
     </div>
 
       <ReadingPlanBookCard bookId={book.id} isFinished={isFinished} />
+
+      <BookReviewSection bookId={book.id} />
 
       <Dialog
         open={isEditing}

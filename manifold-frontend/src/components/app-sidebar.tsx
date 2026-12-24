@@ -5,6 +5,7 @@ import {
   RiBookOpenLine,
   RiCommandLine,
   RiPriceTag3Line,
+  RiStarLine,
 } from "@remixicon/react"
 
 import { NavSection } from "@/components/nav-section"
@@ -21,15 +22,19 @@ import {
 } from "@/components/ui/sidebar"
 
 /**
- * Only the sections the MVP API can serve. Reviews, reading goals, lists and
- * bookmarks have no endpoints yet (MVP-CONTRACT.md §1.2), so they are not shown
- * rather than shown broken.
+ * Only the sections backed by existing API endpoints are shown; reading goals,
+ * lists and standalone bookmarks have no endpoints yet (MVP-CONTRACT.md §1.2).
  */
 const NAV_ITEMS = [
   {
     title: "My Library",
     url: "/",
     icon: <RiBookOpenLine />,
+  },
+  {
+    title: "Reviews",
+    url: "/reviews",
+    icon: <RiStarLine />,
   },
   {
     title: "Upload Book",

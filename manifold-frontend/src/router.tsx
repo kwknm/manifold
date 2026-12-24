@@ -11,6 +11,7 @@ import { LibraryPage } from "@/pages/library"
 import { LoginPage } from "@/pages/login"
 import { NotFoundPage } from "@/pages/not-found"
 import { RegisterPage } from "@/pages/register"
+import { ReviewsPage } from "@/pages/reviews"
 import { SettingsPage } from "@/pages/settings"
 import { TagsPage } from "@/pages/tags"
 
@@ -51,6 +52,7 @@ const router = createBrowserRouter([
           },
           { path: "books/:bookId", element: <BookDetailPage /> },
           { path: "tags", element: <TagsPage /> },
+          { path: "reviews", element: <ReviewsPage /> },
           { path: "settings", element: <SettingsPage /> },
         ],
       },

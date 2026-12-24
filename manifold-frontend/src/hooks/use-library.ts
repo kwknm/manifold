@@ -54,6 +54,8 @@ export function useDeleteBook() {
     mutationFn: (id: string) => deleteBook(id),
     onSuccess: (_result, id) => {
       queryClient.removeQueries({ queryKey: bookQueryKey(id) })
+      // Deleting a book cascades to its review, so the public feed is stale too.
+      void queryClient.invalidateQueries({ queryKey: ["reviews"] })
       return invalidateBookLists(queryClient)
     },
   })

@@ -380,6 +380,91 @@ namespace Catalog.Api.Migrations
                     b.ToTable("ReadingProgress", (string)null);
                 });
 
+            modelBuilder.Entity("Catalog.Api.Database.Entities.Review", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AuthorName")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("BookId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("Rating")
+                        .HasPrecision(2, 1)
+                        .HasColumnType("numeric(2,1)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BookId");
+
+                    b.HasIndex("CreatedAt", "Id")
+                        .HasDatabaseName("IX_Reviews_CreatedAt_Id");
+
+                    b.HasIndex("UserId", "BookId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_Reviews_UserId_BookId");
+
+                    b.ToTable("Reviews", (string)null);
+                });
+
+            modelBuilder.Entity("Catalog.Api.Database.Entities.ReviewLike", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("ReviewId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ReviewId", "UserId")
+                        .IsUnique()
+                        .HasDatabaseName("IX_ReviewLikes_ReviewId_UserId");
+
+                    b.ToTable("ReviewLikes", (string)null);
+                });
+
+            modelBuilder.Entity("Catalog.Api.Database.Entities.ReviewQuote", b =>
+                {
+                    b.Property<Guid>("ReviewId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BookNoteId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("ReviewId", "BookNoteId");
+
+                    b.HasIndex("BookNoteId");
+
+                    b.ToTable("ReviewQuotes", (string)null);
+                });
+
             modelBuilder.Entity("Catalog.Api.Database.Entities.Tag", b =>
                 {
                     b.Property<Guid>("Id")
@@ -478,6 +563,39 @@ namespace Catalog.Api.Migrations
                     b.HasOne("Catalog.Api.Database.Entities.Book", null)
                         .WithMany()
                         .HasForeignKey("BookId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Catalog.Api.Database.Entities.Review", b =>
+                {
+                    b.HasOne("Catalog.Api.Database.Entities.Book", null)
+                        .WithMany()
+                        .HasForeignKey("BookId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Catalog.Api.Database.Entities.ReviewLike", b =>
+                {
+                    b.HasOne("Catalog.Api.Database.Entities.Review", null)
+                        .WithMany()
+                        .HasForeignKey("ReviewId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Catalog.Api.Database.Entities.ReviewQuote", b =>
+                {
+                    b.HasOne("Catalog.Api.Database.Entities.BookNote", null)
+                        .WithMany()
+                        .HasForeignKey("BookNoteId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Catalog.Api.Database.Entities.Review", null)
+                        .WithMany()
+                        .HasForeignKey("ReviewId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
